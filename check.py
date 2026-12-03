@@ -1,0 +1,548 @@
+#!/usr/bin/env python3
+"""WAPA outage watch: read WAPA's public outage map, alert on watched feeders, publish a status page.
+
+Every run:
+  1. Reads the two JSON endpoints behind WAPA's Web Outage Viewer (outageviewer.viwapa.vi).
+  2. Works out which feeders are out (whole feeder, or part of one) and on which island.
+  3. Sends an ntfy push when a watched feeder (default 7A) goes down, gets worse,
+     gets a restoration estimate, or comes back on.
+  4. Writes site/status.json for the phone page and state/state.json for the next run.
+
+Standard library only, so the GitHub runner needs no installs.
+"""
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+BASE = os.environ.get("WAPA_BASE", "http://outageviewer.viwapa.vi:7575/data")
+WATCH = [f.strip().upper() for f in (os.environ.get("WATCH_FEEDERS") or "7A").split(",") if f.strip()]
+NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
+NTFY_SERVER = os.environ.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
+PAGE_URL = os.environ.get("PAGE_URL", "").strip()
+STATE_FILE = Path(os.environ.get("STATE_FILE", "state/state.json"))
+SITE_DIR = Path(os.environ.get("SITE_DIR", "site"))
+DRY_RUN = os.environ.get("DRY_RUN") == "1"
+FIXTURE = os.environ.get("FIXTURE")  # a saved {"summary":..., "outages":...} file, for testing
+
+TZ = ZoneInfo("America/St_Thomas")
+CLEAR_AFTER = 2            # polls a feeder must be missing before we call it restored (map records flicker)
+STALE_MINUTES = 45         # WAPA's own update time older than this = the map has stopped updating
+FAIL_ALERT_AFTER = 3       # failed reads in a row before we warn that the map can't be reached
+HISTORY_DAYS = 14
+STTJ_SERVED = 30500        # approx. customers on the St. Thomas-St. John grid (WAPA's map reports both districts together)
+DISTRICT_WIDE_PCT = 80     # STT-STJ share out that counts as an island-wide outage
+
+# Rotational outage schedule (a PDF WAPA replaces in place; see schedule.py)
+ALERTS_PAGE = "https://www.viwapa.vi/news-information/advisory-details"
+SCHEDULE_CHECK_MINUTES = int(os.environ.get("SCHEDULE_CHECK_MINUTES") or 5)
+HEADS_UP_MINUTES = int(os.environ.get("HEADS_UP_MINUTES") or 30)   # 0 turns heads-up pushes off
+SCHEDULE_SLACK_MINUTES = 30   # an outage this close to a scheduled window still counts as "on schedule"
+
+
+# ---------------------------------------------------------------- names and places
+
+FEEDER_WHOLE = re.compile(r"^(?:STT |STX )?Feeder\s*0*(\d{1,2}[A-Z])\b", re.I)
+FEEDER_TOKEN = re.compile(r"(?<![0-9A-Z])0*(\d{1,2}[A-Z])(?![0-9A-Z])")
+TRANSFORMER = re.compile(r"^(T-[TCJ]-|FUS[TCJ]-|STT\d|STX_?\d)", re.I)
+# Equipment-style names are shown as-is. Anything else on WAPA's map can be free text
+# (sometimes a street address or a person's name), so it is shown only when it names a feeder.
+EQUIPMENT = re.compile(
+    r"(T-[TCJ]-\d+[A-Z]?(_\d+)?|(STX |STT )?Feeder [0-9A-Z]{1,4}|(STX|STT)_?\d+(_\d+)?"
+    r"|FUS[TCJ]-\d+[A-Z]?|(TSW|ISW|REC|RECC|UGS)-[0-9A-Z-]+|OCD\d+)", re.I)
+
+
+def norm_feeder(f):
+    return re.sub(r"^0+", "", f.strip().upper())
+
+
+def place_of(o):
+    """District and island from the map point, falling back to the name's prefix."""
+    pt = o.get("outagePoint") or {}
+    lat, lng = pt.get("lat"), pt.get("lng")
+    name = (o.get("outageName") or "").upper()
+    if isinstance(lat, (int, float)) and isinstance(lng, (int, float)) and lat and lng:
+        if lat < 18.0:
+            return "STX", "St. Croix"
+        if lng > -64.815:
+            return "STTJ", "St. John"
+        return "STTJ", "St. Thomas"
+    if name.startswith(("T-C-", "STX", "FUSC")):
+        return "STX", "St. Croix"
+    if name.startswith(("T-J-", "FUSJ")):
+        return "STTJ", "St. John"
+    if name.startswith(("T-T-", "STT", "FUST")):
+        return "STTJ", "St. Thomas"
+    return "STTJ", "St. Thomas"   # unlabelled feeder records are almost all STT-STJ
+
+
+def classify(o):
+    name = (o.get("outageName") or "").strip()
+    whole = FEEDER_WHOLE.match(name)
+    if whole:
+        return name, "feeder", [norm_feeder(whole.group(1))]
+    if TRANSFORMER.match(name):
+        return name, "transformer", []
+    mentions = []
+    for m in FEEDER_TOKEN.finditer(name.upper()):
+        f = norm_feeder(m.group(1))
+        if f not in mentions:
+            mentions.append(f)
+    # A recloser or in-line switch (REC-7A-1B-NSTR) sits on one feeder: the first code is the
+    # feeder and the rest is the device's own label. A tie switch (TSW-7B-9C) joins two feeders.
+    if mentions and re.match(r"^(REC|RECC|ISW|UGS|OCD)\b", name, re.I):
+        mentions = mentions[:1]
+    if mentions:
+        return name, "part", mentions
+    shown = name if EQUIPMENT.fullmatch(name) else "Unlabelled outage"
+    return shown, "device", []
+
+
+def clean_cause(c):
+    if not c:
+        return None
+    c = re.sub(r"^\d+\s*", "", str(c)).strip()
+    return c or None
+
+
+# ---------------------------------------------------------------- time helpers
+
+def now_utc():
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def parse(ts):
+    if not ts:
+        return None
+    try:
+        ts = re.sub(r"(\.\d{6})\d+", r"\1", ts)   # WAPA sends 7-digit fractions
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=TZ)
+    except ValueError:
+        return None
+
+
+def iso(dt):
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z") if dt else None
+
+
+def clock(dt):
+    """'2:03 PM' today, 'Tue 2:03 PM' otherwise (St. Thomas time)."""
+    local = dt.astimezone(TZ)
+    today = now_utc().astimezone(TZ).date()
+    text = local.strftime("%-I:%M %p")
+    return text if local.date() == today else local.strftime("%a ") + text
+
+
+def span(seconds):
+    m = max(0, int(round(seconds / 60)))
+    if m < 60:
+        return f"{m} min"
+    h, m = divmod(m, 60)
+    if h < 48:
+        return f"{h}h {m:02d}m"
+    return f"{h // 24}d {h % 24}h"
+
+
+# ---------------------------------------------------------------- network
+
+def get_json(endpoint, tries=3):
+    last = None
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(f"{BASE}/{endpoint}", headers={"User-Agent": "wapa-outage-watch/1.0", "Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.load(r)
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError) as e:
+            last = e
+            time.sleep(2 + 3 * i)
+    raise RuntimeError(f"{endpoint}: {last}")
+
+
+def http_get(url, headers=None, timeout=60):
+    """(status, body bytes, response headers); a 304 comes back as a status, not an error."""
+    req = urllib.request.Request(url, headers={"User-Agent": "wapa-outage-watch/1.0", **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read(), r.headers
+    except urllib.error.HTTPError as e:
+        if e.code == 304:
+            return 304, b"", e.headers
+        raise
+
+
+def notify(title, message, priority=3, tags="zap"):
+    if not NTFY_TOPIC or DRY_RUN:
+        print(f"[alert{' (dry run)' if DRY_RUN else ' (no NTFY_TOPIC)'}] P{priority} {title} | {message}")
+        return
+    # HTTP headers must be Latin-1, so titles stay plain ASCII; the message body is UTF-8.
+    headers = {"Title": title, "Priority": str(priority), "Tags": tags}
+    if PAGE_URL:
+        headers["Click"] = PAGE_URL
+    try:
+        req = urllib.request.Request(f"{NTFY_SERVER}/{NTFY_TOPIC}", data=message.encode("utf-8"),
+                                     method="POST", headers=headers)
+        urllib.request.urlopen(req, timeout=20).read()
+        print(f"Sent alert: {title}")
+    except Exception as e:   # an alert failure must not stop the page update
+        print(f"Alert failed: {e}", file=sys.stderr)
+
+
+# ---------------------------------------------------------------- state
+
+def load_state():
+    try:
+        return json.loads(STATE_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps(state, indent=1))
+
+
+def is_watched(key):
+    district, feeder = key.split(":", 1)
+    return district == "STTJ" and feeder in WATCH
+
+
+# ---------------------------------------------------------------- rotation schedule
+
+def hm(text):
+    """'16:00' -> '4 PM', '24:00' -> '12 AM', '06:30' -> '6:30 AM'."""
+    h, m = map(int, text.split(":"))
+    h %= 24
+    suffix = "AM" if h < 12 else "PM"
+    h12 = h % 12 or 12
+    return f"{h12}:{m:02d} {suffix}" if m else f"{h12} {suffix}"
+
+
+def window_label(w):
+    return f"{hm(w['start'])}-{hm(w['end'])}"
+
+
+def window_times(day, w):
+    d = datetime.fromisoformat(day).replace(tzinfo=TZ)
+    sh, sm = map(int, w["start"].split(":"))
+    eh, em = map(int, w["end"].split(":"))
+    return d + timedelta(hours=sh, minutes=sm), d + timedelta(hours=eh, minutes=em)
+
+
+def watched_windows(day_sched):
+    """{feeder: [window, ...]} for the watched feeders."""
+    out = {}
+    for w in day_sched.get("windows", []):
+        for f in w["feeders"]:
+            if f["feeder"] in WATCH:
+                out.setdefault(f["feeder"], []).append(w)
+    return out
+
+
+def describe_day(day, day_sched):
+    label = datetime.fromisoformat(day).strftime("%a %b %-d")
+    ww = watched_windows(day_sched)
+    parts = []
+    for f in WATCH:
+        if f in ww:
+            parts.append(f"Feeder {f} out " + ", ".join(window_label(w) + (" (partial)" if any(
+                x["feeder"] == f and x["partial"] for x in w["feeders"]) else "") for w in ww[f]))
+        else:
+            parts.append(f"Feeder {f} is not on it")
+    return label, "; ".join(parts)
+
+
+def refresh_schedule(state, now):
+    """Fetch WAPA's rotation schedule PDF when it changes. Never raises."""
+    sch = state.setdefault("schedule", {"days": {}})
+    last = parse(sch.get("checked"))
+    if last and now - last < timedelta(minutes=SCHEDULE_CHECK_MINUTES):
+        return
+    sch["checked"] = iso(now)
+    try:
+        import schedule as wapa_schedule
+    except ImportError:
+        sch["error"] = "PyMuPDF is not installed, so the schedule can't be read"
+        return
+    url = wapa_schedule.URL
+    try:   # the Alerts page links the current version (…pdf?sfvrsn=…), which dodges stale caches
+        page = http_get(ALERTS_PAGE, timeout=30)[1].decode("utf-8", "ignore")
+        links = re.findall(r'href="(/docs/default-source/outage-schedule/[^"]*?\.pdf(?:\?[^"]*)?)"', page, re.I)
+        links = [l for l in links if "stt" in l.lower()] or links
+        if links:
+            url = "https://www.viwapa.vi" + links[0].replace("&amp;", "&")
+    except Exception as e:
+        print(f"Alerts page not read ({e}); using the fixed schedule address")
+    fetched = parse(sch.get("fetched"))
+    if url == sch.get("url") and fetched and now - fetched < timedelta(minutes=60):
+        return
+    try:
+        headers = {"If-Modified-Since": sch["modified"]} if url == sch.get("url") and sch.get("modified") else {}
+        status, blob, resp = http_get(url, headers)
+        sch["fetched"], sch["url"] = iso(now), url
+        if status == 304:
+            sch.pop("error", None)
+            return
+        parsed = wapa_schedule.parse(blob)
+        if not parsed["date"] or not parsed["windows"]:
+            raise ValueError("no date or time windows found in the PDF")
+    except Exception as e:
+        sch["error"] = f"Couldn't read WAPA's rotation schedule: {e}"[:200]
+        print(sch["error"], file=sys.stderr)
+        return
+    sch.pop("error", None)
+    sch["modified"] = resp.get("Last-Modified")
+    day = parsed["date"]
+    old = sch["days"].get(day)
+    sch["days"][day] = {"windows": parsed["windows"], "url": url, "posted": sch["modified"], "fetched": iso(now)}
+    today = now.astimezone(TZ).date().isoformat()
+    sch["days"] = {d: v for d, v in sorted(sch["days"].items()) if d >= (now.astimezone(TZ) - timedelta(days=1)).date().isoformat()}
+    print(f"Rotation schedule for {day}: {len(parsed['windows'])} windows")
+    if day < today:
+        return   # WAPA hasn't replaced yesterday's yet
+    if old is None or watched_windows(old) != watched_windows(sch["days"][day]):
+        label, text = describe_day(day, sch["days"][day])
+        notify(f"Rotation schedule {'updated' if old else 'posted'} for {label}",
+               f"{text}.\nWAPA only uses it if needed, and not every listed feeder may go out."
+               + (f"\n{PAGE_URL}" if PAGE_URL else ""), priority=3, tags="calendar")
+
+
+def schedule_heads_up(state, now):
+    if HEADS_UP_MINUTES <= 0:
+        return
+    sent = state.setdefault("heads_up_sent", [])
+    for day, ds in state.get("schedule", {}).get("days", {}).items():
+        for f, wins in watched_windows(ds).items():
+            for w in wins:
+                start, end = window_times(day, w)
+                key = f"{day}T{w['start']}:{f}"
+                if key in sent or not (now < start <= now + timedelta(minutes=HEADS_UP_MINUTES)):
+                    continue
+                if f"STTJ:{f}" in state.get("open", {}):
+                    continue   # out right now; warn later if it comes back before this window
+                area = next((x["area"] for x in w["feeders"] if x["feeder"] == f and x["area"]), "")
+                partial = any(x["feeder"] == f and x["partial"] for x in w["feeders"])
+                notify(f"Feeder {f}: scheduled outage at {hm(w['start'])}",
+                       f"WAPA's rotation schedule has {'part of ' if partial else ''}Feeder {f}"
+                       f"{f' ({area})' if area else ''} out {window_label(w)}. It's only used if needed, "
+                       "so it may not happen; you'll get another alert if it does.", priority=3, tags="calendar,hourglass")
+                sent.append(key)
+    state["heads_up_sent"] = sent[-60:]
+
+
+def schedule_note(feeder, state, when):
+    """How an outage that started at `when` lines up with today's rotation schedule."""
+    days = state.get("schedule", {}).get("days", {})
+    day = when.astimezone(TZ).date().isoformat()
+    if day not in days:
+        return ""
+    slack = timedelta(minutes=SCHEDULE_SLACK_MINUTES)
+    for w in days[day]["windows"]:
+        if any(x["feeder"] == feeder for x in w["feeders"]):
+            start, end = window_times(day, w)
+            if start - slack <= when <= end:
+                return f"Scheduled rotation ({window_label(w)})"
+    return "Not on today's rotation schedule"
+
+
+# ---------------------------------------------------------------- main
+
+def build(summary, outages, now):
+    records, feeders = [], {}
+    sttj_out = 0
+    for o in outages or []:
+        shown, kind, fdrs = classify(o)
+        district, island = place_of(o)
+        if district == "STX":
+            continue   # St. Thomas-St. John only
+        cust = int(o.get("customersOutNow") or 0)
+        sttj_out += cust
+        start = parse(o.get("outageStartTime"))
+        rec = {
+            "name": shown, "kind": kind, "feeders": fdrs, "district": district, "island": island,
+            "customers": cust, "start": iso(start), "eta": iso(parse(o.get("estimatedTimeOfRestoral"))),
+            "cause": clean_cause(o.get("cause")), "crew": bool(o.get("crewAssigned")),
+            "verified": bool(o.get("verified")), "work_status": (o.get("outageWorkStatus") or "").strip() or None,
+            "streets": len(o.get("streetsAffected") or []),
+        }
+        records.append(rec)
+        for f in fdrs:
+            key = f"{district}:{f}"
+            fd = feeders.setdefault(key, {"key": key, "feeder": f, "district": district, "island": island,
+                                          "kind": "part", "customers": 0, "shared": 0, "since": None, "eta": None,
+                                          "cause": None, "crew": False, "records": []})
+            if kind == "feeder":
+                fd["kind"] = "whole"
+            # A record naming two feeders (a tie switch like TSW-7B-9C) can't be split, so it is
+            # reported apart instead of being counted in both feeders' totals.
+            fd["shared" if len(fdrs) > 1 else "customers"] += cust
+            if start and (not fd["since"] or iso(start) < fd["since"]):
+                fd["since"] = iso(start)
+            if rec["eta"] and (not fd["eta"] or rec["eta"] > fd["eta"]):
+                fd["eta"] = rec["eta"]
+            fd["cause"] = fd["cause"] or rec["cause"]
+            fd["crew"] = fd["crew"] or rec["crew"]
+            if island == "St. John":
+                fd["island"] = "St. John"
+            fd["records"].append(shown)
+    records.sort(key=lambda r: -r["customers"])
+    flist = sorted(feeders.values(), key=lambda f: (f["kind"] != "whole", -(f["customers"] or f["shared"])))
+    upd = parse((summary or {}).get("updateTime"))
+    return {
+        "records": records, "feeders": flist, "wapa_updated": iso(upd),
+        "stale": bool(upd and (now - upd) > timedelta(minutes=STALE_MINUTES)),
+        "totals": {"sttj_out": sttj_out, "sttj_served": STTJ_SERVED, "sttj_pct": round(100 * sttj_out / STTJ_SERVED)},
+    }
+
+
+def track(state, data, now):
+    """Open/close feeder outage events and send alerts for watched feeders."""
+    open_ = state.setdefault("open", {})
+    history = state.setdefault("history", [])
+    current = {f["key"]: f for f in data["feeders"]}
+    link = f"\n{PAGE_URL}" if PAGE_URL else ""
+
+    for key, f in current.items():
+        ev = open_.get(key)
+        since = parse(f["since"]) or now
+        if not ev:
+            ev = open_[key] = {"feeder": f["feeder"], "district": f["district"], "start": iso(min(since, now)),
+                               "first_seen": iso(now), "kind": f["kind"], "peak": 0, "missing": 0, "eta": None,
+                               "alerted": None}
+        ev["missing"] = 0
+        ev.pop("first_missing", None)
+        ev["last_seen"] = iso(now)
+        ev["peak"] = max(ev.get("peak", 0), f["customers"] or f["shared"])
+        if f["kind"] == "whole":
+            ev["kind"] = "whole"
+
+        if not is_watched(key):
+            continue
+        name = f"Feeder {f['feeder']}"
+        details = [f"{f['customers']:,} customers out" if f["customers"] else None,
+                   f"{f['shared']:,} more on a shared switch" if f["shared"] else None,
+                   f"since {clock(since)}",
+                   f"cause: {f['cause']}" if f["cause"] else None,
+                   f"WAPA estimate: back by {clock(parse(f['eta']))}" if f["eta"] else None,
+                   "crew assigned" if f["crew"] else None,
+                   schedule_note(f["feeder"], state, since) or None]
+        body = " · ".join(d for d in details if d)
+        if f["kind"] == "part":
+            body += f"\nOn the map as: {', '.join(f['records'][:3])}"
+        if ev.get("alerted") is None:
+            if f["kind"] == "whole":
+                notify(f"{name} is DOWN", body + link, priority=5, tags="rotating_light,zap")
+            else:
+                notify(f"Part of {name} is out", body + link, priority=4, tags="warning,zap")
+            ev["alerted"] = f["kind"]
+        elif ev["alerted"] == "part" and f["kind"] == "whole":
+            notify(f"{name} is now fully DOWN", body + link, priority=5, tags="rotating_light,zap")
+            ev["alerted"] = "whole"
+        elif f["eta"] and f["eta"] != ev.get("eta"):
+            notify(f"{name}: WAPA estimate", f"Power expected back by {clock(parse(f['eta']))}.{link}",
+                   priority=3, tags="hourglass")
+        ev["eta"] = f["eta"] or ev.get("eta")   # the down alert above already carried any estimate
+
+    for key in list(open_):
+        if key in current:
+            continue
+        ev = open_[key]
+        ev["missing"] = ev.get("missing", 0) + 1
+        ev.setdefault("first_missing", iso(now))
+        if ev["missing"] < CLEAR_AFTER:
+            continue
+        start, end = parse(ev["start"]), parse(ev["first_missing"])
+        history.append({"feeder": ev["feeder"], "district": ev["district"], "kind": ev["kind"],
+                        "start": ev["start"], "end": ev["first_missing"], "peak": ev.get("peak", 0),
+                        "minutes": round((end - start).total_seconds() / 60)})
+        del open_[key]
+        if is_watched(key) and ev.get("alerted"):
+            notify(f"Feeder {ev['feeder']} power is back", f"Off the outage map as of {clock(end)}, "
+                   f"about {span((end - start).total_seconds())} after it went out at {clock(start)}.{link}",
+                   priority=3, tags="white_check_mark,bulb")
+
+    cutoff = iso(now - timedelta(days=HISTORY_DAYS))
+    state["history"] = [h for h in history if h["end"] >= cutoff][-400:]
+
+    # Island-wide outage on St. Thomas-St. John, even if WAPA doesn't list 7A by name.
+    pct = data["totals"]["sttj_pct"]
+    if pct >= DISTRICT_WIDE_PCT and not state.get("district_alerted"):
+        if not any(is_watched(k) for k in current):
+            notify("Island-wide outage on St. Thomas", f"About {pct}% of St. Thomas-St. John customers are out "
+                   f"({data['totals']['sttj_out']:,}). {', '.join(WATCH)} is very likely affected.{link}",
+                   priority=5, tags="rotating_light,zap")
+        state["district_alerted"] = iso(now)
+    elif pct < 50 and state.get("district_alerted"):
+        state.pop("district_alerted")
+
+    # WAPA's map has stopped updating (common when the grid itself is down).
+    if data["stale"] and not state.get("stale_alerted"):
+        notify("WAPA outage map is not updating", f"WAPA last updated its map at {clock(parse(data['wapa_updated']))}. "
+               f"Alerts can't be trusted until it updates again.{link}", priority=3, tags="warning")
+        state["stale_alerted"] = iso(now)
+    elif not data["stale"] and state.get("stale_alerted"):
+        state.pop("stale_alerted")
+        notify("WAPA outage map is updating again", "Outage alerts are working normally.", priority=2, tags="ok")
+
+
+def main():
+    now = now_utc()
+    state = load_state()
+    if not FIXTURE or os.environ.get("SCHEDULE_IN_TESTS"):
+        refresh_schedule(state, now)
+    error = None
+    try:
+        if FIXTURE:
+            fx = json.loads(Path(FIXTURE).read_text())
+            summary, outages = fx["summary"], fx["outages"]
+        else:
+            summary, outages = get_json("outageSummary"), get_json("outages")
+        if not isinstance(outages, list):
+            raise RuntimeError("outages: unexpected response")
+    except Exception as e:
+        error = str(e)
+        print(f"Could not read WAPA's map: {error}", file=sys.stderr)
+
+    if error:
+        state["fails"] = state.get("fails", 0) + 1
+        if state["fails"] == FAIL_ALERT_AFTER:
+            notify("Can't reach WAPA's outage map", f"{FAIL_ALERT_AFTER} checks in a row failed ({error[:120]}). "
+                   "Feeder alerts are paused until it answers again.", priority=3, tags="warning")
+        status = state.get("last_status") or {"records": [], "feeders": [], "totals": {}}
+    else:
+        if state.get("fails", 0) >= FAIL_ALERT_AFTER:
+            notify("WAPA's outage map is back", "Feeder alerts are working again.", priority=2, tags="ok")
+        state["fails"] = 0
+        status = build(summary, outages, now)
+        track(state, status, now)
+        schedule_heads_up(state, now)
+        state["last_status"] = status
+        state["last_ok"] = iso(now)
+
+    page = dict(status)
+    page.update({
+        "generated": iso(now), "last_ok": state.get("last_ok"), "error": error, "watch": WATCH,
+        "open": {k: {"start": v["start"], "kind": v["kind"]} for k, v in state.get("open", {}).items()},
+        "history": state.get("history", []),
+        "schedule": {k: v for k, v in state.get("schedule", {}).items() if k in ("days", "error", "url", "checked")},
+    })
+    SITE_DIR.mkdir(parents=True, exist_ok=True)
+    (SITE_DIR / "status.json").write_text(json.dumps(page, separators=(",", ":")))
+    save_state(state)
+
+    watched = [f for f in status.get("feeders", []) if is_watched(f["key"])]
+    print(f"{now.astimezone(TZ):%Y-%m-%d %H:%M} AST · {len(status.get('records', []))} outage records · "
+          f"{len(status.get('feeders', []))} feeders affected · watched: "
+          + (", ".join(f"{f['feeder']} {f['kind'].upper()} ({f['customers']})" for f in watched) or "all on"))
+    if error and state["fails"] >= FAIL_ALERT_AFTER:
+        sys.exit(1)   # let GitHub email about a run of failures
+
+
+if __name__ == "__main__":
+    main()
