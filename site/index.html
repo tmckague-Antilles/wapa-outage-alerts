@@ -36,9 +36,9 @@
   main { max-width: 720px; margin: 0 auto; padding: 14px 14px calc(env(safe-area-inset-bottom) + 28px); }
   .banner { border-radius: 12px; padding: 10px 14px; margin-bottom: 12px; font-size: 14px; background: var(--amber-bg); color: var(--amber); }
   .hero { border-radius: 18px; padding: 18px; margin-bottom: 12px; background: var(--card); border: 2px solid var(--line); }
-  .hero.on { border-color: var(--green-dot); background: var(--green-bg); }
-  .hero.down { border-color: var(--red); background: var(--red-bg); }
-  .hero.part { border-color: var(--amber-dot); background: var(--amber-bg); }
+  .hero.on { border: 3px solid var(--green-dot); }
+  .hero.down { border: 3px solid var(--red); }
+  .hero.part { border: 3px solid var(--amber-dot); }
   .hero .label { font-size: 13px; font-weight: 700; letter-spacing: 1.2px; text-transform: uppercase; color: var(--muted); display: flex; justify-content: space-between; }
   .hero .state { font-size: 34px; font-weight: 800; margin: 4px 0 2px; }
   .hero.on .state { color: var(--green); } .hero.down .state { color: var(--red); } .hero.part .state { color: var(--amber); }
@@ -54,7 +54,6 @@
   .chip.now { background: var(--red); border-color: var(--red); color: #fff; }
   .chip.nowon { background: var(--amber-bg); border-color: var(--amber-dot); color: var(--amber); }
   .rot .head { width: 100%; display: flex; justify-content: space-between; }
-  .rot a { color: var(--blue); }
   .chip.next { border-color: var(--amber-dot); }
   footer { font-size: 12px; color: var(--muted); margin: 26px 4px 0; line-height: 1.5; }
   footer a { color: var(--blue); }
@@ -122,10 +121,9 @@ function rotationLine(feeder, isOut) {
   const tmr = sched(1);
   const todayDone = s && s.windows.filter(w => w.feeders.some(f => f.feeder === feeder)).every(w => winState(s.day, w) === "past");
   if ((!s || todayDone) && has(tmr)) { s = tmr; when = "Tomorrow"; }
-  const pdf = s && s.url ? `<a href="${esc(s.url)}" rel="noopener">WAPA PDF</a>` : "";
   if (!s) return `<div class="rot">${data.schedule && data.schedule.error ? esc(data.schedule.error) : "No rotation schedule posted for today yet."}</div>`;
   const wins = s.windows.filter(w => w.feeders.some(f => f.feeder === feeder));
-  if (!wins.length) return `<div class="rot"><div class="head"><span>Not on ${when.toLowerCase()}'s rotation schedule.</span>${pdf}</div></div>`;
+  if (!wins.length) return `<div class="rot"><div class="head"><span>Not on ${when.toLowerCase()}'s rotation schedule.</span></div></div>`;
   let nextDone = false;
   const chips = wins.map(w => {
     let st = winState(s.day, w);
@@ -134,7 +132,7 @@ function rotationLine(feeder, isOut) {
     const part = w.feeders.find(f => f.feeder === feeder).partial ? " (part)" : "";
     return `<span class="chip ${st}">${winLabel(w)}${part}${st === "nowon" ? " · now" : ""}</span>`;
   }).join("");
-  return `<div class="rot"><div class="head"><span>${when}'s rotation</span>${pdf}</div>${chips}</div>`;
+  return `<div class="rot"><div class="head"><span>${when}'s rotation</span></div>${chips}</div>`;
 }
 
 async function load() {
