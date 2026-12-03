@@ -1,6 +1,6 @@
 # WAPA Outage Watch
 
-Phone alerts when **WAPA Feeder 7A** (St. Thomas) goes down, plus a simple live page: the 7A card with today's 7A rotation windows, then a list of other St. Thomas–St. John feeders that are out.
+Phone alerts when **WAPA Feeder 7A** (St. Thomas) goes down, plus a one-card live page: 7A's status and its rotation windows for today.
 
 - **Alerts** come through [ntfy](https://ntfy.sh) (the same app and channel as the appliance power alerts).
 - **Live page:** https://tmckague-antilles.github.io/wapa-outage-alerts/ (add it to your home screen).
@@ -22,7 +22,7 @@ Phone alerts when **WAPA Feeder 7A** (St. Thomas) goes down, plus a simple live 
 
 Outages WAPA lists only by transformer (`T-T-12345`) can't be tied to a feeder, so a single transformer failure on 7A won't trigger an alert. Rotating outages and feeder trips do.
 
-To watch more feeders, set the repo variable `WATCH_FEEDERS` (Settings > Secrets and variables > Actions > Variables), e.g. `7A,10B`. On the page, tap the star next to any feeder to pin it to the top on that device (no alerts).
+To watch more feeders, set the repo variable `WATCH_FEEDERS` (Settings > Secrets and variables > Actions > Variables), e.g. `7A,10B`.
 
 ## Rotation schedule
 

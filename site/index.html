@@ -48,7 +48,6 @@
   details summary { cursor: pointer; color: var(--blue); font-size: 14px; margin-top: 10px; list-style: none; }
   details summary::-webkit-details-marker { display: none; }
   .areas { font-size: 14px; color: var(--muted); margin-top: 6px; }
-  .tiles { display: grid; grid-template-columns: 1fr; gap: 10px; margin-bottom: 4px; }
   .rot { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; align-items: center; font-size: 13px; color: var(--muted); }
   .chip { border-radius: 999px; padding: 3px 10px; font-size: 13px; font-weight: 600; background: var(--card); border: 1px solid var(--line); color: var(--ink); }
   .chip.past { opacity: .45; text-decoration: line-through; }
@@ -57,31 +56,6 @@
   .rot .head { width: 100%; display: flex; justify-content: space-between; }
   .rot a { color: var(--blue); }
   .chip.next { border-color: var(--amber-dot); }
-  .tag { display: inline-block; font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 6px; background: var(--line); color: var(--muted); margin-left: 4px; vertical-align: 1px; }
-  .tile { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; }
-  .tile .n { font-size: 24px; font-weight: 800; }
-  .tile .t { font-size: 13px; color: var(--muted); }
-  .bar { height: 6px; background: var(--line); border-radius: 3px; margin-top: 8px; overflow: hidden; }
-  .bar i { display: block; height: 100%; background: var(--red); border-radius: 3px; }
-  h2 { font-size: 15px; margin: 22px 4px 8px; display: flex; justify-content: space-between; align-items: baseline; }
-  h2 small { font-weight: 400; color: var(--muted); font-size: 13px; }
-  .list { background: var(--card); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
-  .item { padding: 12px 14px; border-top: 1px solid var(--line); }
-  .item:first-child { border-top: 0; }
-  .item .top { display: flex; align-items: center; gap: 10px; }
-  .badge { min-width: 48px; text-align: center; font-weight: 800; font-size: 15px; border-radius: 9px; padding: 5px 6px; color: #fff; background: var(--red); }
-  .badge.part { background: var(--amber-dot); }
-  .badge.done { background: var(--muted); }
-  .item .main { flex: 1; min-width: 0; }
-  .item .main .a { font-weight: 600; }
-  .item .main .b { font-size: 13px; color: var(--muted); }
-  .item .right { text-align: right; font-size: 13px; color: var(--muted); white-space: nowrap; }
-  .item .right b { display: block; font-size: 15px; color: var(--ink); }
-  .pin { border: 0; background: none; font-size: 20px; color: var(--muted); padding: 2px 4px; }
-  .pin.on { color: #f5b400; }
-  .empty { padding: 16px; color: var(--muted); font-size: 14px; text-align: center; }
-  .more { display: none; margin-top: 8px; font-size: 13px; color: var(--muted); }
-  .item.open .more { display: block; }
   footer { font-size: 12px; color: var(--muted); margin: 26px 4px 0; line-height: 1.5; }
   footer a { color: var(--blue); }
 </style>
@@ -99,12 +73,6 @@
 <main>
   <div id="banner"></div>
   <div id="heroes"></div>
-  <div class="tiles" id="tiles"></div>
-
-
-  <h2>Feeders out now <small id="fcount"></small></h2>
-  <div class="list" id="feeders"></div>
-
   <footer>
     Live data from WAPA's public <a href="http://outageviewer.viwapa.vi:7575/" rel="noopener">outage map</a> and
     <a href="https://www.viwapa.vi/news-information/advisory-details" rel="noopener">rotation schedule</a>, checked every few minutes.
@@ -114,10 +82,7 @@
 
 <script>
 const TZ = "America/St_Thomas";
-const STJ_FEEDERS = new Set(["7E", "9E", "8E"]);
 let data = null, places = {};
-const district = "STTJ";
-let pinned = JSON.parse(localStorage.getItem("pinned") || "[]");
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fmtN = n => (n ?? 0).toLocaleString("en-US");
@@ -140,7 +105,6 @@ function dur(ms) {
   return Math.floor(h / 24) + "d " + (h % 24) + "h";
 }
 const ago = iso => iso ? dur(Date.now() - new Date(iso)) : "";
-const islandOf = f => STJ_FEEDERS.has(f.feeder) || f.island === "St. John" ? "St. John" : "St. Thomas";
 
 // ---- rotation schedule (times are St. Thomas local, "HH:MM", end may be "24:00")
 const todayStr = (offset = 0) => new Date(Date.now() + offset * 864e5).toLocaleDateString("en-CA", { timeZone: TZ });
@@ -152,11 +116,6 @@ function hmLabel(hm) { let [h, m] = hm.split(":").map(Number); h %= 24; const s 
 const winLabel = w => `${hmLabel(w.start)}–${hmLabel(w.end)}`;
 function sched(offset = 0) { const day = todayStr(offset); const d = data.schedule && data.schedule.days && data.schedule.days[day]; return d ? { day, ...d } : null; }
 function winState(day, w) { const [a, b] = winTimes(day, w), n = Date.now(); return n >= b ? "past" : n >= a ? "now" : "future"; }
-function scheduledNow(feeder) {
-  const s = sched(); if (!s) return null;
-  const slack = 30 * 60000, n = Date.now();
-  return s.windows.find(w => { const [a, b] = winTimes(s.day, w); return n >= a - slack && n <= b && w.feeders.some(f => f.feeder === feeder); }) || null;
-}
 function rotationLine(feeder, isOut) {
   const has = s => s && s.windows.some(w => w.feeders.some(f => f.feeder === feeder));
   let s = sched(), when = "Today";
@@ -177,7 +136,6 @@ function rotationLine(feeder, isOut) {
   }).join("");
   return `<div class="rot"><div class="head"><span>${when}'s rotation</span>${pdf}</div>${chips}</div>`;
 }
-const areaList = f => (f.district === "STTJ" && places[f.feeder]) || null;
 
 async function load() {
   try {
@@ -198,7 +156,6 @@ function heroCard(feeder) {
   const f = data.feeders.find(x => x.key === key);
   const hist = data.history.filter(h => h.district === "STTJ" && h.feeder === feeder);
   const areas = places[feeder];
-  const isWatch = data.watch.includes(feeder);
   let cls = "on", state = "Power on", lines = "";
   if (f) {
     cls = f.kind === "whole" ? "down" : "part";
@@ -223,29 +180,10 @@ function heroCard(feeder) {
       : `<div class="since">Not on WAPA's outage map</div>`;
   }
   return `<div class="hero ${cls}">
-    <div class="label"><span>Feeder ${esc(feeder)}${isWatch ? " · alerts on" : " · pinned"}</span>
-      ${isWatch ? "" : `<button class="pin on" data-pin="${esc(feeder)}" aria-label="Unpin">★</button>`}</div>
+    <div class="label"><span>Feeder ${esc(feeder)} · alerts on</span></div>
     <div class="state">${state}</div>${lines}
     ${rotationLine(feeder, !!f)}
     ${areas ? `<details><summary>Areas on ${esc(feeder)} (${areas.length})</summary><div class="areas">${areas.map(esc).join(" · ")}</div></details>` : ""}
-  </div>`;
-}
-
-function feederRow(f) {
-  const since = f.since || (data.open[f.key] || {}).start;
-  const areas = areaList(f);
-  const pinnable = f.district === "STTJ" && !data.watch.includes(f.feeder);
-  const isPinned = pinned.includes(f.feeder);
-  return `<div class="item" data-toggle>
-    <div class="top">
-      <span class="badge ${f.kind === "part" ? "part" : ""}">${esc(f.feeder)}</span>
-      <div class="main"><div class="a">${islandOf(f)}${scheduledNow(f.feeder) ? `<span class="tag">on schedule</span>` : (sched() ? `<span class="tag">unscheduled</span>` : "")}</div>
-        <div class="b">${f.kind === "whole" ? "Whole feeder" : "Part of feeder"} · ${f.eta ? "est. back " + clock(f.eta) : "no estimate"}${f.cause ? " · " + esc(f.cause) : ""}${f.crew ? " · crew" : ""}</div></div>
-      <div class="right"><b>${fmtN(f.customers || f.shared)}</b>${since ? `since ${clock(since)}` : ""}</div>
-      ${pinnable ? `<button class="pin ${isPinned ? "on" : ""}" data-pin="${esc(f.feeder)}" aria-label="Pin">${isPinned ? "★" : "☆"}</button>` : ""}
-    </div>
-    <div class="more">On the map as: ${f.records.map(esc).join(", ")}${f.shared ? ` · ${fmtN(f.shared)} customers on a switch shared with another feeder` : ""}
-      ${areas ? `<br>Areas: ${areas.map(esc).join(" · ")}` : ""}</div>
   </div>`;
 }
 
@@ -256,36 +194,14 @@ function render() {
   const warn = [];
   if (d.error) warn.push(`The last check couldn't reach WAPA's map (${esc(d.error).slice(0, 80)}). Showing the last good data from ${clock(d.last_ok)}.`);
   if (d.stale) warn.push(`WAPA hasn't updated its map since ${clock(d.wapa_updated)}, so this may be out of date.`);
-  if (checkedMin > 20) warn.push(`No check has run for ${dur(checkedMin * 60000)}. The schedule may be paused.`);
+  if (checkedMin > 20) warn.push(`No check has run for ${dur(checkedMin * 60000)}. Checks may be paused.`);
   $("banner").innerHTML = warn.map(w => `<div class="banner">${w}</div>`).join("");
 
-  const heroFeeders = [...d.watch, ...pinned.filter(p => !d.watch.includes(p))];
-  $("heroes").innerHTML = heroFeeders.map(heroCard).join("");
-
-  const t = d.totals || {};
-  $("tiles").innerHTML = [
-    ["St. Thomas & St. John", t.sttj_out, t.sttj_pct],
-  ].map(([n, out, pct]) => `<div class="tile"><div class="n">${fmtN(out)}</div><div class="t">${n} customers out${pct != null ? ` · ~${pct}%` : ""}</div>
-    <div class="bar"><i style="width:${Math.min(100, pct || 0)}%"></i></div></div>`).join("");
-
-  const fl = d.feeders.filter(f => f.district === district);
-  $("fcount").textContent = fl.length ? `${fl.length} affected` : "";
-  $("feeders").innerHTML = fl.length ? fl.map(feederRow).join("") : `<div class="empty">No feeders on the outage map right now.</div>`;
+  $("heroes").innerHTML = d.watch.map(heroCard).join("");
 
 }
 
 
-document.addEventListener("click", e => {
-  const pin = e.target.closest("[data-pin]");
-  if (pin) {
-    const f = pin.dataset.pin;
-    pinned = pinned.includes(f) ? pinned.filter(x => x !== f) : [...pinned, f];
-    localStorage.setItem("pinned", JSON.stringify(pinned));
-    render(); return;
-  }
-  const row = e.target.closest("[data-toggle]");
-  if (row) row.classList.toggle("open");
-});
 $("refresh").onclick = load;
 document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
 setInterval(load, 60000);
