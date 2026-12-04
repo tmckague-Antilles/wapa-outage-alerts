@@ -26,7 +26,7 @@ To watch more feeders, set the repo variable `WATCH_FEEDERS` (Settings > Secrets
 
 ## Rotation schedule
 
-**From WAPA's alert emails (fastest).** WAPA ALERT emails (`no-reply@viwapa.vi`) list the rotation as plain text, often hours before the website changes. `apps-script/Code.gs` runs every minute in the Gmail account that gets them, keeps the newest 5 in the repo variable `WAPA_EMAILS` (rotation text only: the footer, which has a personal unsubscribe link, is dropped), and starts a check. `email_schedule.py` reads them. The emails carry no date, so the first window goes on the day whose start time is nearest the send time. A mid-day update replaces that day's windows from its first window on. "IF NEEDED" windows are marked as such.
+**From WAPA's alert emails (fastest).** WAPA ALERT emails (`no-reply@viwapa.vi`) list the rotation as plain text, often hours before the website changes. `apps-script/Code.gs` runs every minute in the Gmail account that gets them, keeps the newest 5 in the repo variable `WAPA_EMAILS` (rotation text only: the footer, which has a personal unsubscribe link, is dropped), and starts a check. `email_schedule.py` reads them. The first window goes on the date the email names ("in effect on Thursday, December 3"); "UPDATE 12 AM" emails name none, so those go on the day whose start time is nearest the send time. A mid-day update replaces that day's windows from its first window on. "IF NEEDED" windows are marked as such.
 
 Install the script: script.google.com > New project > paste `Code.gs` > Project Settings > Script Properties > `GITHUB_TOKEN` = a fine-grained token for this repo with **Actions** and **Variables** set to Read and write > run `setup()` once and allow access.
 

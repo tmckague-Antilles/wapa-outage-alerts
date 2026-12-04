@@ -11,13 +11,13 @@ before the website's PDF changes:
     3 AM–6 AM
     ...
 
-The email has no date, so the first window is placed at the occurrence of its start time
+The first window goes on the date the email names; if it names none, on the occurrence of its start time
 nearest the time the email was sent, and each later window that starts earlier in the clock
 than the one before it rolls over to the next day. Standard library only.
 """
 import html
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 _T = r"(\d{1,2})(?::(\d{2}))?\s*([AP])\.?\s*M\.?|(noon|midnight)"
 WINDOW = re.compile(r"^(?:" + _T + r")\s*(?:[-–—]|to)\s*(?:" + _T + r")$", re.I)
@@ -42,6 +42,33 @@ def text_of(body):
         body = html.unescape(re.sub(r"<[^>]+>", "", body))
     body = body.replace(" ", " ")
     return [re.sub(r"\s+", " ", line).strip() for line in body.splitlines() if line.strip()]
+
+
+MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august",
+          "september", "october", "november", "december"]
+DATE = re.compile(r"\b(" + "|".join(MONTHS) + r")\.?\s+(\d{1,2})(?:st|nd|rd|th)?\b(?:,?\s+(\d{4}))?", re.I)
+
+
+def stated_date(lines, sent_day):
+    """The date named in the text before the first time window, if it's within 2 days of sending."""
+    intro = []
+    for line in lines:
+        if WINDOW.match(line):
+            break
+        intro.append(line)
+    m = DATE.search(" ".join(intro))   # plain-text bodies wrap mid-sentence ("December 3, / 2026")
+    if not m:
+        return None
+    month, day = MONTHS.index(m.group(1).lower()) + 1, int(m.group(2))
+    years = [int(m.group(3))] if m.group(3) else [sent_day.year - 1, sent_day.year, sent_day.year + 1]
+    for y in years:
+        try:
+            d = date(y, month, day)
+        except ValueError:
+            continue
+        if abs((d - sent_day).days) <= 2:
+            return d
+    return None
 
 
 def is_sttj(lines):
@@ -85,11 +112,13 @@ def parse(body, sent, tz):
     if not windows:
         return []
 
-    # Date the first window: the occurrence of its start nearest the send time.
+    # Date the first window: the date the email names ("in effect on Thursday, December 3"),
+    # else the occurrence of its start time nearest the send time.
     local = sent.astimezone(tz)
     first = windows[0]["start"]
-    base = min((local.date() + timedelta(days=d) for d in (-1, 0, 1)),
-               key=lambda d: abs(datetime(d.year, d.month, d.day, tzinfo=tz) + timedelta(minutes=first) - local))
+    base = stated_date(lines, local.date()) or min(
+        (local.date() + timedelta(days=d) for d in (-1, 0, 1)),
+        key=lambda d: abs(datetime(d.year, d.month, d.day, tzinfo=tz) + timedelta(minutes=first) - local))
     days, day, prev = {}, base, None
     for w in windows:
         if prev is not None and w["start"] <= prev:
