@@ -37,6 +37,10 @@ CLEAR_AFTER = 2            # polls a feeder must be missing before we call it re
 STALE_MINUTES = 45         # WAPA's own update time older than this = the map has stopped updating
 FAIL_ALERT_AFTER = 3       # failed reads in a row before we warn that the map can't be reached
 HISTORY_DAYS = 14
+GAP_MINUTES = 15           # checks further apart than this: a restore time in between is unknown
+# One-off: before the 2-minute trigger existed, no checks ran 4:52 PM Dec 3 to 6:25 AM Dec 4,
+# so that 7A outage was recorded as lasting all night. Its real end is somewhere in that gap.
+HISTORY_REPAIRS = {("7A", "2026-12-03T20:16:42Z"): {"end": "2026-12-03T20:52:40Z", "end_by": "2026-12-04T10:25:48Z"}}
 STTJ_SERVED = 30500        # approx. customers on the St. Thomas-St. John grid (WAPA's map reports both districts together)
 DISTRICT_WIDE_PCT = 80     # STT-STJ share out that counts as an island-wide outage
 
@@ -544,15 +548,28 @@ def track(state, data, now):
         if ev["missing"] < CLEAR_AFTER:
             continue
         start, end = parse(ev["start"]), parse(ev["first_missing"])
-        history.append({"feeder": ev["feeder"], "district": ev["district"], "kind": ev["kind"],
-                        "start": ev["start"], "end": ev["first_missing"], "peak": ev.get("peak", 0),
-                        "minutes": round((end - start).total_seconds() / 60)})
+        seen = parse(ev.get("last_seen")) or start
+        rec = {"feeder": ev["feeder"], "district": ev["district"], "kind": ev["kind"],
+               "start": ev["start"], "end": ev["first_missing"], "peak": ev.get("peak", 0)}
+        unsure = end - seen > timedelta(minutes=GAP_MINUTES)
+        if unsure:   # no checks ran for a while, so it came back somewhere in that gap
+            rec.update(end=iso(seen), end_by=ev["first_missing"])
+            end = seen
+        rec["minutes"] = round((end - start).total_seconds() / 60)
+        history.append(rec)
         del open_[key]
         if is_watched(key) and ev.get("alerted"):
-            notify(f"Feeder {ev['feeder']} power is back", f"Off the outage map as of {clock(end)}, "
-                   f"about {span((end - start).total_seconds())} after it went out at {clock(start)}.{link}",
-                   priority=3, tags="white_check_mark,bulb")
+            when = (f"Back sometime between {clock(seen)} and {clock(parse(rec['end_by']))} (no checks ran in between), "
+                    f"after going out at {clock(start)}." if unsure else
+                    f"Off the outage map as of {clock(end)}, about {span((end - start).total_seconds())} "
+                    f"after it went out at {clock(start)}.")
+            notify(f"Feeder {ev['feeder']} power is back", when + link, priority=3, tags="white_check_mark,bulb")
 
+    for h in history:
+        fix = HISTORY_REPAIRS.get((h["feeder"], h["start"]))
+        if fix and "end_by" not in h:
+            h.update(fix)
+            h["minutes"] = round((parse(h["end"]) - parse(h["start"])).total_seconds() / 60)
     cutoff = iso(now - timedelta(days=HISTORY_DAYS))
     state["history"] = [h for h in history if h["end"] >= cutoff][-400:]
 

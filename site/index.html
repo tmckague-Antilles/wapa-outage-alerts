@@ -201,8 +201,10 @@ function heroCard(feeder) {
     const hrs = hist.reduce((s, h) => s + h.minutes, 0) / 60;
     const days = Math.min(14, Math.max(1, Math.round((Date.now() - new Date(data.history[0]?.start || Date.now())) / 864e5)));
     lines = last
-      ? `<div class="since">Last outage ended ${clock(last.end)} (${dur(last.minutes * 60000)})</div>
-         <div class="facts"><span><b>${hist.length}</b> outage${hist.length === 1 ? "" : "s"} ${days === 1 ? "in the past 24 hours" : `in the past ${days} days`}</span><span><b>${hrs.toFixed(1)}</b> hours out</span></div>`
+      ? `<div class="since">${last.end_by
+           ? `Last outage ended between ${clock(last.end)} and ${clock(last.end_by)}`
+           : `Last outage ended ${clock(last.end)} (${dur(last.minutes * 60000)})`}</div>
+         <div class="facts"><span><b>${hist.length}</b> outage${hist.length === 1 ? "" : "s"} ${days === 1 ? "in the past 24 hours" : `in the past ${days} days`}</span><span><b>${hrs.toFixed(1)}</b>${hist.some(h => h.end_by) ? "+" : ""} hours out</span></div>`
       : `<div class="since">Not on WAPA's outage map</div>`;
   }
   return `<div class="hero ${cls}">
