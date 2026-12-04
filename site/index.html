@@ -56,6 +56,7 @@
   .rot .head { width: 100%; display: flex; justify-content: space-between; }
   .chip.next { border-color: var(--amber-dot); }
   .chip.maybe:not(.now):not(.nowon) { border-style: dashed; }
+  body.old main { opacity: .45; transition: opacity .2s; }
   footer { font-size: 12px; color: var(--muted); margin: 26px 4px 0; line-height: 1.5; }
   footer a { color: var(--blue); }
 </style>
@@ -139,15 +140,38 @@ function rotationLine(feeder, isOut) {
   return `<div class="rot"><div class="head"><span>${when}'s rotation</span>${from}</div>${chips}</div>`;
 }
 
+// Phones freeze a home-screen page's timers while it's in the background, so don't trust a
+// timer to have run: every time the page is shown, or a few seconds pass, check how old the
+// data is and fetch again. Old data is dimmed until fresh data arrives.
+let lastFetch = 0, loading = false, retry = null, hiddenAt = 0;
+const OLD_MS = 90000;   // not fetched for this long (it should be every 60 s) = shown dimmed as updating
 async function load() {
+  if (loading) return;
+  loading = true;
+  clearTimeout(retry);
+  markOld();
   try {
     const r = await fetch("status.json?t=" + Date.now(), { cache: "no-store" });
     if (!r.ok) throw new Error(r.status);
     data = await r.json();
+    lastFetch = Date.now();
     render();
   } catch (e) {
-    $("sub").textContent = "Couldn't load the latest status — retrying";
+    $("sub").textContent = navigator.onLine === false ? "Offline — showing old data" : "Couldn't load the latest status — retrying";
+    retry = setTimeout(load, 5000);
+  } finally {
+    loading = false;
   }
+}
+function markOld() {
+  const old = !lastFetch || Date.now() - lastFetch > OLD_MS;
+  document.body.classList.toggle("old", old);
+  if (old && data) $("sub").textContent = `Updating… last check ${ago(data.generated)} ago`;
+}
+function wake() {
+  if (document.hidden) { hiddenAt = Date.now(); return; }
+  if (hiddenAt && Date.now() - hiddenAt > 60 * 60000) { location.reload(); return; }   // pick up page changes too
+  if (Date.now() - lastFetch > 15000) load();
 }
 async function loadPlaces() {
   try { places = (await (await fetch("places.json")).json()).feeders; } catch (e) {}
@@ -192,11 +216,12 @@ function heroCard(feeder) {
 function render() {
   const d = data;
   const checkedMin = (Date.now() - new Date(d.generated)) / 60000;
-  $("sub").textContent = `Checked ${ago(d.generated)} ago` + (d.wapa_updated ? ` · WAPA map ${clock(d.wapa_updated)}` : "");
+  markOld();
+  if (!document.body.classList.contains("old")) $("sub").textContent = `Checked ${ago(d.generated)} ago` + (d.wapa_updated ? ` · WAPA map ${clock(d.wapa_updated)}` : "");
   const warn = [];
   if (d.error) warn.push(`The last check couldn't reach WAPA's map (${esc(d.error).slice(0, 80)}). Showing the last good data from ${clock(d.last_ok)}.`);
   if (d.stale) warn.push(`WAPA hasn't updated its map since ${clock(d.wapa_updated)}, so this may be out of date.`);
-  if (checkedMin > 20) warn.push(`No check has run for ${dur(checkedMin * 60000)}. Checks may be paused.`);
+  if (checkedMin > 10) warn.push(`No check has run for ${dur(checkedMin * 60000)}. Checks may be paused.`);
   $("banner").innerHTML = warn.map(w => `<div class="banner">${w}</div>`).join("");
 
   $("heroes").innerHTML = d.watch.map(heroCard).join("");
@@ -205,12 +230,19 @@ function render() {
 
 
 $("refresh").onclick = load;
-document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
-setInterval(load, 60000);
-setInterval(() => {
+document.addEventListener("visibilitychange", wake);
+window.addEventListener("pageshow", wake);
+window.addEventListener("focus", wake);
+window.addEventListener("online", load);
+setInterval(() => {   // wall-clock check, so a frozen timer catches up as soon as it runs again
+  if (!document.hidden && Date.now() - lastFetch > 60000) load();
   document.querySelectorAll("[data-tick]").forEach(el => el.textContent = dur(Date.now() - new Date(el.dataset.tick)));
-  if (data) $("sub").textContent = `Checked ${ago(data.generated)} ago` + (data.wapa_updated ? ` · WAPA map ${clock(data.wapa_updated)}` : "");
-}, 30000);
+  if (data && !loading) {
+    markOld();
+    if (!document.body.classList.contains("old"))
+      $("sub").textContent = `Checked ${ago(data.generated)} ago` + (data.wapa_updated ? ` · WAPA map ${clock(data.wapa_updated)}` : "");
+  }
+}, 5000);
 loadPlaces().then(load);
 </script>
 </body>
