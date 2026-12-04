@@ -56,6 +56,30 @@
   .rot .head { width: 100%; display: flex; justify-content: space-between; }
   .chip.next { border-color: var(--amber-dot); }
   .chip.maybe:not(.now):not(.nowon) { border-style: dashed; }
+  .panel { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 16px 18px; margin-bottom: 12px; }
+  .panel h2 { font-size: 13px; font-weight: 700; letter-spacing: 1.2px; text-transform: uppercase; color: var(--muted);
+    margin: 0 0 12px; display: flex; justify-content: space-between; gap: 8px; }
+  .panel h2 span:last-child { letter-spacing: 0; text-transform: none; font-weight: 600; }
+  .lane { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .ll { width: 58px; flex: none; font-size: 12px; color: var(--muted); }
+  .track { position: relative; flex: 1; height: 24px; background: var(--bg); border-radius: 6px; overflow: hidden; }
+  .track i { position: absolute; top: 0; bottom: 0; }
+  .track .plan { background: var(--red-bg); box-shadow: inset 0 0 0 1.5px var(--red); border-radius: 4px; }
+  .track .plan.part { background: var(--amber-bg); box-shadow: inset 0 0 0 1.5px var(--amber-dot); }
+  .track .plan.maybe { background: none; box-shadow: none; border: 1.5px dashed var(--red); border-radius: 4px; }
+  .track .act { top: 5px; bottom: 5px; background: var(--red); border-radius: 3px; }
+  .track .act.part { background: var(--amber-dot); }
+  .track .unsure { top: 5px; bottom: 5px; background: repeating-linear-gradient(45deg, var(--red) 0 2px, transparent 2px 6px); opacity: .55; }
+  .track .gap { background: repeating-linear-gradient(-45deg, var(--line) 0 3px, transparent 3px 7px); }
+  .track .nowl { width: 3px; margin-left: -1px; background: var(--ink); box-shadow: 0 0 0 1.5px var(--card); border-radius: 2px; }
+  .axis { display: flex; justify-content: space-between; margin: 2px 0 0 66px; font-size: 11px; color: var(--muted); }
+  .week .track { height: 18px; }
+  .week .track .act, .week .track .unsure { top: 4px; bottom: 4px; }
+  .hrs { width: 46px; flex: none; text-align: right; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 10px; font-size: 12px; color: var(--muted); }
+  .legend i { display: inline-block; width: 18px; height: 10px; margin-right: 5px; vertical-align: -1px; border-radius: 2px; }
+  .stats { display: flex; flex-direction: column; gap: 4px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 14px; color: var(--muted); }
+  .stats b { color: var(--ink); }
   body.old main { opacity: .45; transition: opacity .2s; }
   footer { font-size: 12px; color: var(--muted); margin: 26px 4px 0; line-height: 1.5; }
   footer a { color: var(--blue); }
@@ -173,6 +197,109 @@ function wake() {
   if (hiddenAt && Date.now() - hiddenAt > 60 * 60000) { location.reload(); return; }   // pick up page changes too
   if (Date.now() - lastFetch > 15000) load();
 }
+// ---- timeline (item 1) and last 7 days (item 2). AST is UTC-4 all year, no DST.
+const DAY = 864e5;
+const dayStart = day => Date.parse(day + "T00:00:00-04:00");
+const dayName = day => new Date(dayStart(day) + 12 * 36e5).toLocaleDateString("en-US", { timeZone: TZ, weekday: "short" })
+  + " " + Number(day.slice(8));
+function outagesFor(feeder) {
+  const list = (data.history || []).filter(h => h.district === "STTJ" && h.feeder === feeder).map(h =>
+    ({ s: Date.parse(h.start), e: Date.parse(h.end), by: h.end_by ? Date.parse(h.end_by) : 0, kind: h.kind }));
+  const o = (data.open || {})["STTJ:" + feeder];
+  if (o) list.push({ s: Date.parse(o.start), e: Date.now(), by: 0, kind: o.kind });
+  return list;
+}
+function planFor(feeder, day) {   // null = no schedule known for that day
+  const sh = data.sched_history && data.sched_history[day];
+  return sh ? (sh[feeder] || []) : null;
+}
+function blindSpots() {   // times no checks ran: before watching started, and gaps
+  const c = data.coverage || {};
+  const out = (c.gaps || []).map(([a, b]) => [Date.parse(a), Date.parse(b)]);
+  if (c.since) out.push([0, Date.parse(c.since)]);
+  return out;
+}
+function track(day, { plan, outs, gaps, now }) {
+  const t0 = dayStart(day), pct = ms => Math.max(0, Math.min(100, (ms - t0) / DAY * 100));
+  const bar = (a, b, cls, title = "") => {
+    const l = pct(a), r = pct(b);
+    return r > l ? `<i class="${cls}" style="left:${l.toFixed(2)}%;width:${(r - l).toFixed(2)}%"${title ? ` title="${esc(title)}"` : ""}></i>` : "";
+  };
+  let html = "";
+  (gaps || []).forEach(([a, b]) => html += bar(a, Math.min(b, Date.now()), "gap", "No checks ran"));
+  (plan || []).forEach(w => {
+    const [a, b] = winTimes(day, w);
+    html += bar(+a, +b, "plan" + (w.if_needed ? " maybe" : "") + (w.partial ? " part" : ""),
+      winLabel(w) + (w.if_needed ? " if needed" : "") + (w.partial ? " (part)" : ""));
+  });
+  (outs || []).forEach(o => {
+    html += bar(o.s, o.e, "act" + (o.kind === "part" ? " part" : ""), `Out ${clock(new Date(o.s).toISOString())}`);
+    if (o.by) html += bar(o.e, o.by, "unsure", "Came back somewhere in here");
+  });
+  if (now && Date.now() >= t0 && Date.now() < t0 + DAY) html += bar(Date.now(), Date.now() + 1, "nowl");
+  return `<div class="track">${html}</div>`;
+}
+function hoursOut(day, outs) {
+  const a = dayStart(day), b = a + DAY;
+  let ms = 0, unsure = false;
+  outs.forEach(o => {
+    ms += Math.max(0, Math.min(o.e, b) - Math.max(o.s, a));
+    if (o.by && o.by > a && o.e < b) unsure = true;
+  });
+  return { h: ms / 36e5, unsure };
+}
+function timelinePanel(feeder) {
+  const today = todayStr(), tmr = todayStr(1);
+  const outs = outagesFor(feeder), gaps = blindSpots();
+  const planT = planFor(feeder, today), planM = planFor(feeder, tmr);
+  const lanes = [
+    `<div class="lane"><span class="ll">Plan</span>${track(today, { plan: planT, now: true })}</div>`,
+    `<div class="lane"><span class="ll">Actual</span>${track(today, { outs, gaps, now: true })}</div>`,
+  ];
+  if (planM && planM.length) lanes.push(`<div class="lane"><span class="ll">${esc(dayName(tmr))}</span>${track(tmr, { plan: planM })}</div>`);
+  const note = planT === null ? "no schedule yet" : planT.length ? "" : `${feeder} not on schedule`;
+  return `<section class="panel"><h2><span>Today · ${esc(feeder)}</span><span>${esc(note)}</span></h2>
+    ${lanes.join("")}
+    <div class="axis"><span>12a</span><span>6a</span><span>12p</span><span>6p</span><span>12a</span></div>
+    <div class="legend">
+      <span><i style="background:var(--red)"></i>Out</span>
+      <span><i style="background:var(--red-bg);box-shadow:inset 0 0 0 1.5px var(--red)"></i>Planned</span>
+      <span><i style="border:1.5px dashed var(--red)"></i>If needed</span>
+      <span><i style="background:repeating-linear-gradient(-45deg,var(--line) 0 3px,transparent 3px 7px)"></i>Not checked</span>
+    </div></section>`;
+}
+function statsLines(st) {
+  if (!st || (!st.planned && !st.maybe)) return `<div>Averages fill in as rotations happen.</div>`;
+  const lines = [];
+  if (st.planned) lines.push(`Planned rotations happened <b>${st.used} of ${st.planned}</b> times`);
+  if (st.late_n) {
+    const m = st.late_min;
+    lines.push(`They usually start <b>${Math.abs(m) <= 2 ? "on time" : Math.abs(m) + " min " + (m > 0 ? "late" : "early")}</b>`
+      + ` <span>(${st.late_n} seen)</span>`);
+  }
+  if (st.over_n) {
+    const m = st.over_min;
+    lines.push(`Power usually returns <b>${Math.abs(m) <= 2 ? "on time" : Math.abs(m) + " min " + (m > 0 ? "after" : "before") + " the window ends"}</b>`
+      + ` <span>(${st.over_n} seen)</span>`);
+  }
+  if (st.maybe) lines.push(`"If needed" windows happened <b>${st.maybe_used} of ${st.maybe}</b> times`);
+  return lines.map(l => `<div>${l}</div>`).join("");
+}
+function weekPanel(feeder) {
+  const outs = outagesFor(feeder), gaps = blindSpots();
+  const rows = [];
+  let total = 0, anyUnsure = false;
+  for (let i = 0; i < 7; i++) {
+    const day = todayStr(-i), { h, unsure } = hoursOut(day, outs);
+    total += h; anyUnsure = anyUnsure || unsure;
+    rows.push(`<div class="lane"><span class="ll">${esc(i === 0 ? "Today" : dayName(day))}</span>
+      ${track(day, { plan: planFor(feeder, day), outs, gaps, now: true })}
+      <span class="hrs">${h >= 0.05 ? h.toFixed(1) + (unsure ? "+" : "") + " h" : "—"}</span></div>`);
+  }
+  return `<section class="panel week"><h2><span>Last 7 days · ${esc(feeder)}</span><span>${total.toFixed(1)}${anyUnsure ? "+" : ""} h out</span></h2>
+    ${rows.join("")}
+    <div class="stats">${statsLines((data.stats || {})[feeder])}</div></section>`;
+}
 async function loadPlaces() {
   try { places = (await (await fetch("places.json")).json()).feeders; } catch (e) {}
 }
@@ -226,7 +353,7 @@ function render() {
   if (checkedMin > 10) warn.push(`No check has run for ${dur(checkedMin * 60000)}. Checks may be paused.`);
   $("banner").innerHTML = warn.map(w => `<div class="banner">${w}</div>`).join("");
 
-  $("heroes").innerHTML = d.watch.map(heroCard).join("");
+  $("heroes").innerHTML = d.watch.map(f => heroCard(f) + timelinePanel(f) + weekPanel(f)).join("");
 
 }
 

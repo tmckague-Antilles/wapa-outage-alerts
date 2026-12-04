@@ -40,6 +40,9 @@ HISTORY_DAYS = 14
 GAP_MINUTES = 15           # checks further apart than this: a restore time in between is unknown
 # One-off: before the 2-minute trigger existed, no checks ran 4:52 PM Dec 3 to 6:25 AM Dec 4,
 # so that 7A outage was recorded as lasting all night. Its real end is somewhere in that gap.
+# Before the 2-minute trigger, checks ran only 4:35-4:52 PM Dec 3 and then from 8:28 AM Dec 4.
+# A rotation window with no checks during it can't be judged "skipped", so the stats leave it out.
+COVERAGE_SEED = {"since": "2026-12-03T20:35:00Z", "gaps": [["2026-12-03T20:52:40Z", "2026-12-04T12:28:13Z"]]}
 HISTORY_REPAIRS = {("7A", "2026-12-03T20:16:42Z"): {"end": "2026-12-03T20:52:40Z", "end_by": "2026-12-04T10:25:48Z"}}
 STTJ_SERVED = 30500        # approx. customers on the St. Thomas-St. John grid (WAPA's map reports both districts together)
 DISTRICT_WIDE_PCT = 80     # STT-STJ share out that counts as an island-wide outage
@@ -426,6 +429,81 @@ def schedule_heads_up(state, now):
     state["heads_up_sent"] = sent[-60:]
 
 
+def note_coverage(state, now):
+    """Remember when checks weren't running (gaps of GAP_MINUTES+), for the rotation stats."""
+    cov = state.setdefault("coverage", json.loads(json.dumps(COVERAGE_SEED)))
+    last = parse(state.get("last_check"))
+    if last and now - last > timedelta(minutes=GAP_MINUTES):
+        cov["gaps"].append([iso(last), iso(now)])
+    state["last_check"] = iso(now)
+    cutoff = iso(now - timedelta(days=HISTORY_DAYS))
+    cov["gaps"] = [g for g in cov["gaps"] if g[1] >= cutoff]
+
+
+def keep_schedule_history(state, now):
+    """Each day's watched-feeder windows (latest version seen), kept HISTORY_DAYS for the 7-day view.
+    A day with {} had a schedule without our feeders on it; a missing day had no schedule."""
+    hist = state.setdefault("sched_history", {})
+    for day, ds in state.get("schedule", {}).get("days", {}).items():
+        hist[day] = {f: [{"start": w["start"], "end": w["end"], "partial": entry_for(w, f)["partial"],
+                          "if_needed": bool(entry_for(w, f).get("if_needed"))} for w in wins]
+                     for f, wins in watched_windows(ds).items()}
+    cutoff = (now.astimezone(TZ) - timedelta(days=HISTORY_DAYS)).date().isoformat()
+    state["sched_history"] = {d: v for d, v in sorted(hist.items()) if d >= cutoff}
+
+
+def _median(xs):
+    xs = sorted(xs)
+    if not xs:
+        return None
+    mid = len(xs) // 2
+    return round(xs[mid] if len(xs) % 2 else (xs[mid - 1] + xs[mid]) / 2)
+
+
+def rotation_stats(state, now):
+    """How WAPA's rotation played out for each watched feeder over the kept days.
+
+    A finished window counts as used if an outage on the feeder overlaps it (with
+    SCHEDULE_SLACK_MINUTES either side). Unused windows count only if checks were running
+    throughout, since otherwise we can't know. Lateness uses WAPA's own start time; overrun
+    only uses outages whose end we saw.
+    """
+    cov = state.get("coverage") or COVERAGE_SEED
+    since = parse(cov["since"])
+    gaps = [(parse(a), parse(b)) for a, b in cov["gaps"]]
+    slack = timedelta(minutes=SCHEDULE_SLACK_MINUTES)
+    out = {}
+    for f in WATCH:
+        outs = [(parse(h["start"]), parse(h["end"]), "end_by" in h)
+                for h in state.get("history", []) if h["district"] == "STTJ" and h["feeder"] == f]
+        ev = state.get("open", {}).get(f"STTJ:{f}")
+        if ev:
+            outs.append((parse(ev["start"]), now, True))
+        st = {"planned": 0, "planned_used": 0, "maybe": 0, "maybe_used": 0, "late": [], "over": []}
+        for day, fw in state.get("sched_history", {}).items():
+            for w in fw.get(f, []):
+                ws, we = window_times(day, w)
+                if we > now:
+                    continue
+                hit = [o for o in outs if o[0] < we + slack and o[1] > ws - slack]
+                watched = ws >= since and not any(a < we + slack and b > ws - slack for a, b in gaps)
+                if not hit and not watched:
+                    continue
+                kind = "maybe" if w["if_needed"] else "planned"
+                st[kind] += 1
+                if hit:
+                    st[kind + "_used"] += 1
+                    o = min(hit, key=lambda o: abs(o[0] - ws))
+                    if not w["if_needed"]:
+                        st["late"].append((o[0] - ws).total_seconds() / 60)
+                        if not o[2]:
+                            st["over"].append((o[1] - we).total_seconds() / 60)
+        out[f] = {"planned": st["planned"], "used": st["planned_used"], "maybe": st["maybe"], "maybe_used": st["maybe_used"],
+                  "late_min": _median(st["late"]), "late_n": len(st["late"]),
+                  "over_min": _median(st["over"]), "over_n": len(st["over"])}
+    return out
+
+
 def schedule_note(feeder, state, when):
     """How an outage that started at `when` lines up with today's rotation schedule."""
     days = state.get("schedule", {}).get("days", {})
@@ -628,12 +706,17 @@ def main():
         schedule_heads_up(state, now)
         state["last_status"] = status
         state["last_ok"] = iso(now)
+        note_coverage(state, now)
+    keep_schedule_history(state, now)
 
     page = dict(status)
     page.update({
         "generated": iso(now), "last_ok": state.get("last_ok"), "error": error, "watch": WATCH,
         "open": {k: {"start": v["start"], "kind": v["kind"]} for k, v in state.get("open", {}).items()},
         "history": state.get("history", []),
+        "sched_history": state.get("sched_history", {}),
+        "coverage": state.get("coverage", COVERAGE_SEED),
+        "stats": rotation_stats(state, now),
         "schedule": {k: v for k, v in state.get("schedule", {}).items() if k in ("days", "error", "url", "checked")},
     })
     SITE_DIR.mkdir(parents=True, exist_ok=True)

@@ -1,6 +1,6 @@
 # WAPA Outage Watch
 
-Phone alerts when **WAPA Feeder 7A** (St. Thomas) goes down, plus a one-card live page: 7A's status and its rotation windows for today.
+Phone alerts when **WAPA Feeder 7A** (St. Thomas) goes down, plus a live page: 7A's status card, today's plan-vs-actual timeline, and the last 7 days with how WAPA's rotation usually plays out (how late it starts, how long past the window power returns, how often "if needed" windows happen). Times when no checks ran are shaded and left out of those averages.
 
 - **Alerts** come through [ntfy](https://ntfy.sh) (the same app and channel as the appliance power alerts).
 - **Live page:** https://tmckague-antilles.github.io/wapa-outage-alerts/ (add it to your home screen).
