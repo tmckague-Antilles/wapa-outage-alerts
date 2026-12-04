@@ -10,6 +10,7 @@ Every run:
 
 Standard library only, so the GitHub runner needs no installs.
 """
+import email.utils
 import json
 import os
 import re
@@ -44,6 +45,9 @@ ALERTS_PAGE = "https://www.viwapa.vi/news-information/advisory-details"
 SCHEDULE_CHECK_MINUTES = int(os.environ.get("SCHEDULE_CHECK_MINUTES") or 5)
 HEADS_UP_MINUTES = int(os.environ.get("HEADS_UP_MINUTES") or 30)   # 0 turns heads-up pushes off
 SCHEDULE_SLACK_MINUTES = 30   # an outage this close to a scheduled window still counts as "on schedule"
+# WAPA's rotation alert emails, newest few, as JSON [{id, sent, subject, text}]. A Gmail Apps
+# Script (apps-script/Code.gs) keeps this repo variable up to date; see email_schedule.py.
+WAPA_EMAILS = os.environ.get("WAPA_EMAILS", "").strip()
 
 
 # ---------------------------------------------------------------- names and places
@@ -245,17 +249,101 @@ def watched_windows(day_sched):
     return out
 
 
+def entry_for(w, feeder):
+    return next(x for x in w["feeders"] if x["feeder"] == feeder)
+
+
+def watched_sig(day_sched):
+    """What matters to us about a day's schedule: the watched feeders' windows and flags."""
+    if not day_sched:
+        return None
+    return {f: [(w["start"], w["end"], entry_for(w, f)["partial"], entry_for(w, f).get("if_needed", False))
+                for w in wins] for f, wins in watched_windows(day_sched).items()}
+
+
 def describe_day(day, day_sched):
     label = datetime.fromisoformat(day).strftime("%a %b %-d")
     ww = watched_windows(day_sched)
     parts = []
     for f in WATCH:
         if f in ww:
-            parts.append(f"Feeder {f} out " + ", ".join(window_label(w) + (" (partial)" if any(
-                x["feeder"] == f and x["partial"] for x in w["feeders"]) else "") for w in ww[f]))
+            labels = []
+            for w in ww[f]:
+                e = entry_for(w, f)
+                flags = [t for t, on in (("partial", e["partial"]), ("if needed", e.get("if_needed"))) if on]
+                labels.append(window_label(w) + (f" ({', '.join(flags)})" if flags else ""))
+            parts.append(f"Feeder {f} out " + ", ".join(labels))
         else:
             parts.append(f"Feeder {f} is not on it")
     return label, "; ".join(parts)
+
+
+def store_day(state, now, day, windows, source, posted):
+    """Save one day's schedule unless we already hold a newer one. Returns True if saved.
+
+    An email can be a mid-day update that only lists the windows from now on, so it replaces
+    the day's windows from its first one onward and keeps the earlier ones.
+    """
+    sch = state.setdefault("schedule", {"days": {}})
+    old = sch["days"].get(day)
+    old_posted = parse(old.get("posted_at")) if old else None
+    if old_posted and posted and old_posted > posted:
+        return False
+    if source == "email" and old and windows:
+        windows = [w for w in old["windows"] if w["start"] < windows[0]["start"]] + windows
+    sch["days"][day] = {"windows": windows, "source": source, "posted_at": iso(posted), "fetched": iso(now)}
+    keep_from = (now.astimezone(TZ) - timedelta(days=1)).date().isoformat()
+    sch["days"] = {d: v for d, v in sorted(sch["days"].items()) if d >= keep_from}
+    return True
+
+
+def announce(state, now, day, old_sig, source, posted):
+    """Push the day's watched windows if they changed (and the day isn't over)."""
+    new = state.get("schedule", {}).get("days", {}).get(day)
+    if not new or day < now.astimezone(TZ).date().isoformat() or watched_sig(new) == old_sig:
+        return
+    label, text = describe_day(day, new)
+    origin = f"From WAPA's {clock(posted)} alert email." if source == "email" else "From WAPA's schedule PDF."
+    notify(f"Rotation schedule {'updated' if old_sig is not None else 'posted'} for {label}",
+           f"{text}.\n{origin} WAPA only uses it if needed, and not every listed feeder may go out."
+           + (f"\n{PAGE_URL}" if PAGE_URL else ""), priority=3, tags="calendar")
+
+
+def apply_emails(state, now):
+    """Read WAPA rotation emails passed in by the Gmail script. Never raises."""
+    if not WAPA_EMAILS:
+        return
+    try:
+        emails = json.loads(WAPA_EMAILS)
+        import email_schedule
+    except Exception as e:
+        print(f"WAPA_EMAILS not read: {e}", file=sys.stderr)
+        return
+    seen = state.setdefault("emails_seen", [])
+    days = state.setdefault("schedule", {"days": {}})["days"]
+    before, touched = {}, {}
+    for e in sorted((e for e in emails if isinstance(e, dict)), key=lambda e: e.get("sent") or ""):
+        if not e.get("id") or e["id"] in seen:
+            continue
+        seen.append(e["id"])
+        sent = parse(e.get("sent"))
+        if not sent:
+            continue
+        try:
+            parsed = email_schedule.parse(e.get("text") or "", sent, TZ)
+        except Exception as err:
+            print(f"Email {e['id']} not read: {err}", file=sys.stderr)
+            continue
+        for d in parsed:
+            before.setdefault(d["date"], watched_sig(days.get(d["date"])))
+            if store_day(state, now, d["date"], d["windows"], "email", sent):
+                touched[d["date"]] = sent
+                days = state["schedule"]["days"]
+        print(f"Email {clock(sent)} '{(e.get('subject') or '')[:60]}': "
+              + (", ".join(f"{d['date']} {len(d['windows'])} windows" for d in parsed) or "no rotation in it"))
+    state["emails_seen"] = seen[-50:]
+    for day, sent in touched.items():   # one push per day, after all new emails are applied
+        announce(state, now, day, before.get(day), "email", sent)
 
 
 def refresh_schedule(state, now):
@@ -298,19 +386,16 @@ def refresh_schedule(state, now):
         return
     sch.pop("error", None)
     sch["modified"] = resp.get("Last-Modified")
+    try:
+        posted = email.utils.parsedate_to_datetime(sch["modified"])
+    except (TypeError, ValueError):
+        posted = now
     day = parsed["date"]
-    old = sch["days"].get(day)
-    sch["days"][day] = {"windows": parsed["windows"], "url": url, "posted": sch["modified"], "fetched": iso(now)}
-    today = now.astimezone(TZ).date().isoformat()
-    sch["days"] = {d: v for d, v in sorted(sch["days"].items()) if d >= (now.astimezone(TZ) - timedelta(days=1)).date().isoformat()}
-    print(f"Rotation schedule for {day}: {len(parsed['windows'])} windows")
-    if day < today:
-        return   # WAPA hasn't replaced yesterday's yet
-    if old is None or watched_windows(old) != watched_windows(sch["days"][day]):
-        label, text = describe_day(day, sch["days"][day])
-        notify(f"Rotation schedule {'updated' if old else 'posted'} for {label}",
-               f"{text}.\nWAPA only uses it if needed, and not every listed feeder may go out."
-               + (f"\n{PAGE_URL}" if PAGE_URL else ""), priority=3, tags="calendar")
+    old_sig = watched_sig(sch["days"].get(day))
+    print(f"Rotation schedule PDF for {day}: {len(parsed['windows'])} windows")
+    # A newer alert email for the same day wins over the PDF.
+    if store_day(state, now, day, parsed["windows"], "pdf", posted):
+        announce(state, now, day, old_sig, "pdf", posted)
 
 
 def schedule_heads_up(state, now):
@@ -326,12 +411,13 @@ def schedule_heads_up(state, now):
                     continue
                 if f"STTJ:{f}" in state.get("open", {}):
                     continue   # out right now; warn later if it comes back before this window
-                area = next((x["area"] for x in w["feeders"] if x["feeder"] == f and x["area"]), "")
-                partial = any(x["feeder"] == f and x["partial"] for x in w["feeders"])
-                notify(f"Feeder {f}: scheduled outage at {hm(w['start'])}",
-                       f"WAPA's rotation schedule has {'part of ' if partial else ''}Feeder {f}"
-                       f"{f' ({area})' if area else ''} out {window_label(w)}. It's only used if needed, "
-                       "so it may not happen; you'll get another alert if it does.", priority=3, tags="calendar,hourglass")
+                e = entry_for(w, f)
+                area, partial, if_needed = e["area"], e["partial"], e.get("if_needed")
+                notify(f"Feeder {f}: {'possible' if if_needed else 'scheduled'} outage at {hm(w['start'])}",
+                       f"WAPA's rotation has {'part of ' if partial else ''}Feeder {f}"
+                       f"{f' ({area})' if area else ''} out {window_label(w)}"
+                       + (" if needed, based on load demand." if if_needed else ". It's only used if needed, so it may not happen.")
+                       + " You'll get another alert if it does go out.", priority=3, tags="calendar,hourglass")
                 sent.append(key)
     state["heads_up_sent"] = sent[-60:]
 
@@ -494,6 +580,7 @@ def track(state, data, now):
 def main():
     now = now_utc()
     state = load_state()
+    apply_emails(state, now)   # WAPA's alert emails come first: they're hours ahead of the PDF
     if not FIXTURE or os.environ.get("SCHEDULE_IN_TESTS"):
         refresh_schedule(state, now)
     error = None

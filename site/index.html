@@ -55,6 +55,7 @@
   .chip.nowon { background: var(--amber-bg); border-color: var(--amber-dot); color: var(--amber); }
   .rot .head { width: 100%; display: flex; justify-content: space-between; }
   .chip.next { border-color: var(--amber-dot); }
+  .chip.maybe:not(.now):not(.nowon) { border-style: dashed; }
   footer { font-size: 12px; color: var(--muted); margin: 26px 4px 0; line-height: 1.5; }
   footer a { color: var(--blue); }
 </style>
@@ -129,10 +130,13 @@ function rotationLine(feeder, isOut) {
     let st = winState(s.day, w);
     if (st === "future" && !nextDone) { st = "next"; nextDone = true; }
     if (st === "now" && !isOut) st = "nowon";   // scheduled now, but still on
-    const part = w.feeders.find(f => f.feeder === feeder).partial ? " (part)" : "";
-    return `<span class="chip ${st}">${winLabel(w)}${part}${st === "nowon" ? " · now" : ""}</span>`;
+    const e = w.feeders.find(f => f.feeder === feeder);
+    const part = e.partial ? " (part)" : "";
+    const maybe = e.if_needed ? " · if needed" : "";
+    return `<span class="chip ${st}${e.if_needed ? " maybe" : ""}">${winLabel(w)}${part}${maybe}${st === "nowon" ? " · now" : ""}</span>`;
   }).join("");
-  return `<div class="rot"><div class="head"><span>${when}'s rotation</span></div>${chips}</div>`;
+  const from = s.posted_at ? `<span>updated ${clock(s.posted_at)}</span>` : "";
+  return `<div class="rot"><div class="head"><span>${when}'s rotation</span>${from}</div>${chips}</div>`;
 }
 
 async function load() {

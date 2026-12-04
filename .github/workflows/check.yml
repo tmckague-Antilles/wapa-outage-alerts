@@ -48,6 +48,7 @@ jobs:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           WATCH_FEEDERS: ${{ vars.WATCH_FEEDERS }}
           HEADS_UP_MINUTES: ${{ vars.HEADS_UP_MINUTES }}
+          WAPA_EMAILS: ${{ vars.WAPA_EMAILS }}   # set by the Gmail script, apps-script/Code.gs
           PAGE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
 
       - name: Save alert state

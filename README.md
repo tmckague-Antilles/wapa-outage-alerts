@@ -10,7 +10,7 @@ Phone alerts when **WAPA Feeder 7A** (St. Thomas) goes down, plus a one-card liv
 
 | Alert | Priority | When |
 |---|---|---|
-| Rotation schedule posted / updated | normal | WAPA posts a new schedule; lists 7A's windows (only sent when 7A's windows change) |
+| Rotation schedule posted / updated | normal | A WAPA alert email or the schedule PDF changes 7A's windows; lists them, marking "if needed" ones |
 | Feeder 7A: scheduled outage at 8 PM | normal | 30 minutes before each 7A window (repo variable `HEADS_UP_MINUTES`, 0 = off) |
 | Feeder 7A is DOWN | urgent | WAPA's map shows a whole-feeder record (`Feeder 07A`); says whether it matches the rotation schedule |
 | Part of Feeder 7A is out | high | A switch or recloser on 7A is out (e.g. `REC-7A-1B-NSTR`, `TSW-7A-9C…`) |
@@ -26,7 +26,11 @@ To watch more feeders, set the repo variable `WATCH_FEEDERS` (Settings > Secrets
 
 ## Rotation schedule
 
-WAPA replaces one PDF (`/docs/default-source/outage-schedule/sttstj-rotational-outage-schedule-doc.pdf`) whenever the schedule changes. `schedule.py` reads it by layout: each time-window heading starts a column and every "Feeder …" line under it belongs to that window. It skips text that is off the page or covered by a box drawn on top, since WAPA has edited old labels out that way. The PDF is downloaded only when the link on WAPA's Alerts page changes, or at most hourly with an If-Modified-Since check.
+**From WAPA's alert emails (fastest).** WAPA ALERT emails (`no-reply@viwapa.vi`) list the rotation as plain text, often hours before the website changes. `apps-script/Code.gs` runs every minute in the Gmail account that gets them, keeps the newest 5 in the repo variable `WAPA_EMAILS` (rotation text only: the footer, which has a personal unsubscribe link, is dropped), and starts a check. `email_schedule.py` reads them. The emails carry no date, so the first window goes on the day whose start time is nearest the send time. A mid-day update replaces that day's windows from its first window on. "IF NEEDED" windows are marked as such.
+
+Install the script: script.google.com > New project > paste `Code.gs` > Project Settings > Script Properties > `GITHUB_TOKEN` = a fine-grained token for this repo with **Actions** and **Variables** set to Read and write > run `setup()` once and allow access.
+
+**From WAPA's PDF (backup).** WAPA replaces one PDF (`/docs/default-source/outage-schedule/sttstj-rotational-outage-schedule-doc.pdf`) whenever the schedule changes. `schedule.py` reads it by layout: each time-window heading starts a column and every "Feeder …" line under it belongs to that window. It skips text that is off the page or covered by a box drawn on top, since WAPA has edited old labels out that way. The PDF is downloaded only when the link on WAPA's Alerts page changes, or at most hourly with an If-Modified-Since check.
 
 The schedule is a plan, not a report: WAPA uses it only when needed, and windows often run late. "DOWN" alerts always come from the live map; the schedule adds heads-ups and context. If WAPA changes the PDF's design and it can't be read, the page says so and map alerts carry on.
 
