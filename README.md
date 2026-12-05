@@ -36,7 +36,7 @@ The schedule is a plan, not a report: WAPA uses it only when needed, and windows
 
 ## How it runs
 
-`check.py` runs on GitHub Actions. Each run reads WAPA's map (and the schedule every 5 minutes), sends any alerts, saves its state (which feeders are already out, 14 days of history) in the Actions cache, and publishes `site/` with a fresh `status.json` to GitHub Pages.
+`check.py` runs on GitHub Actions. Each run reads WAPA's map (and the schedule every 5 minutes), sends any alerts, saves its state (which feeders are already out, 14 days of history) in the Actions cache, and publishes a fresh `status.json` as the single commit on the `status` branch. The page reads it through GitHub's contents API, which isn't cached, every 2 minutes, and falls back to the raw file if rate-limited. `site/` goes to GitHub Pages only when it changes: deploying Pages every 2 minutes made it stop updating.
 
 GitHub's own schedule (every 10 min) is only a backup, because it often runs hours late. The real trigger is a **cron-job.org** job every 2 minutes:
 
