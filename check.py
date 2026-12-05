@@ -43,7 +43,11 @@ GAP_MINUTES = 15           # checks further apart than this: a restore time in b
 # Before the 2-minute trigger, checks ran only 4:35-4:52 PM Dec 3 and then from 8:28 AM Dec 4.
 # A rotation window with no checks during it can't be judged "skipped", so the stats leave it out.
 COVERAGE_SEED = {"since": "2026-12-03T20:35:00Z", "gaps": [["2026-12-03T20:52:40Z", "2026-12-04T12:28:13Z"]]}
-HISTORY_REPAIRS = {("7A", "2026-12-03T20:16:42Z"): {"end": "2026-12-03T20:52:40Z", "end_by": "2026-12-04T10:25:48Z"}}
+HISTORY_REPAIRS = {
+    ("7A", "2026-12-03T20:16:42Z", "2026-12-04T10:25:48Z"): {"end": "2026-12-03T20:52:40Z", "end_by": "2026-12-04T10:25:48Z"},
+    # WAPA reused its 6:08 PM record when 7A went out again at 10:02 PM Dec 4.
+    ("7A", "2026-12-04T22:08:40Z", "2026-12-05T04:08:23Z"): {"start": "2026-12-05T02:02:00Z"},
+}
 STTJ_SERVED = 30500        # approx. customers on the St. Thomas-St. John grid (WAPA's map reports both districts together)
 DISTRICT_WIDE_PCT = 80     # STT-STJ share out that counts as an island-wide outage
 
@@ -580,9 +584,16 @@ def track(state, data, now):
         ev = open_.get(key)
         since = parse(f["since"]) or now
         if not ev:
+            # WAPA sometimes reuses an old record (and its start time) when a feeder goes out
+            # again. A start before the feeder's last recorded restore can't be right: use now.
+            last_end = max((h.get("end_by") or h["end"] for h in history
+                            if h["feeder"] == f["feeder"] and h["district"] == f["district"]), default=None)
+            if last_end and since < parse(last_end):
+                since = now
             ev = open_[key] = {"feeder": f["feeder"], "district": f["district"], "start": iso(min(since, now)),
                                "first_seen": iso(now), "kind": f["kind"], "peak": 0, "missing": 0, "eta": None,
                                "alerted": None}
+        since = parse(ev["start"])
         ev["missing"] = 0
         ev.pop("first_missing", None)
         ev["last_seen"] = iso(now)
@@ -644,8 +655,8 @@ def track(state, data, now):
             notify(f"Feeder {ev['feeder']} power is back", when + link, priority=3, tags="white_check_mark,bulb")
 
     for h in history:
-        fix = HISTORY_REPAIRS.get((h["feeder"], h["start"]))
-        if fix and "end_by" not in h:
+        fix = HISTORY_REPAIRS.get((h["feeder"], h["start"], h["end"])) or HISTORY_REPAIRS.get((h["feeder"], h["start"], h.get("end_by")))
+        if fix and not all(h.get(k) == v for k, v in fix.items()):
             h.update(fix)
             h["minutes"] = round((parse(h["end"]) - parse(h["start"])).total_seconds() / 60)
     cutoff = iso(now - timedelta(days=HISTORY_DAYS))

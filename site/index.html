@@ -264,9 +264,10 @@ function track(day, { plan, outs, gaps, now }) {
 }
 function hoursOut(day, outs) {
   const a = dayStart(day), b = a + DAY;
-  let ms = 0, unsure = false;
-  outs.forEach(o => {
-    ms += Math.max(0, Math.min(o.e, b) - Math.max(o.s, a));
+  let ms = 0, unsure = false, upto = a;
+  [...outs].sort((x, y) => x.s - y.s).forEach(o => {   // merge overlaps so nothing counts twice
+    const s = Math.max(o.s, upto), e = Math.min(o.e, b);
+    if (e > s) { ms += e - s; upto = e; }
     if (o.by && o.by > a && o.e < b) unsure = true;
   });
   return { h: ms / 36e5, unsure };
@@ -337,7 +338,7 @@ function heroCard(feeder) {
   if (f) {
     cls = f.kind === "whole" ? "down" : "part";
     state = f.kind === "whole" ? "DOWN" : "Partly out";
-    const since = f.since || (data.open[key] || {}).start;
+    const since = (data.open[key] || {}).start || f.since;   // the app's start; WAPA sometimes reuses old records
     lines = `<div class="since">since ${clock(since)} · <span data-tick="${since}">${dur(Date.now() - new Date(since))}</span></div>
       <div class="facts">
         ${f.customers ? `<span><b>${fmtN(f.customers)}</b> customers out</span>` : ""}
