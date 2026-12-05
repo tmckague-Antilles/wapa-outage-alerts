@@ -12,9 +12,7 @@ Phone alerts when **WAPA Feeder 7A** (St. Thomas) goes down, plus a live page: 7
 |---|---|---|
 | Rotation schedule posted / updated | normal | A WAPA alert email or the schedule PDF changes 7A's windows; lists them, marking "if needed" ones |
 | Feeder 7A: scheduled outage at 8 PM | normal | 30 minutes before each 7A window (repo variable `HEADS_UP_MINUTES`, 0 = off) |
-| Feeder 7A is DOWN | urgent | WAPA's map shows a whole-feeder record (`Feeder 07A`); says whether it matches the rotation schedule |
-| Part of Feeder 7A is out | high | A switch or recloser on 7A is out (e.g. `REC-7A-1B-NSTR`, `TSW-7A-9C…`) |
-| Feeder 7A is now fully DOWN | urgent | A partial outage grows into a whole-feeder one |
+| Feeder 7A is DOWN | urgent | WAPA's map shows 7A out: the whole feeder (`Feeder 07A`) or part of it (a switch or recloser such as `REC-7A-1B-NSTR`), since part of 7A out means this house is out too. Says whether it matches the rotation schedule |
 | Feeder 7A: WAPA estimate | normal | WAPA adds or changes a restoration time |
 | Feeder 7A power is back | normal | 7A has been off the map for 2 checks in a row; includes how long it was out |
 | Island-wide outage on St. Thomas | urgent | About 80%+ of St. Thomas–St. John customers out, even if 7A isn't listed by name |

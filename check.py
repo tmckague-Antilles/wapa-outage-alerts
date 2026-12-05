@@ -268,7 +268,7 @@ def watched_sig(day_sched):
     """What matters to us about a day's schedule: the watched feeders' windows and flags."""
     if not day_sched:
         return None
-    return {f: [(w["start"], w["end"], entry_for(w, f)["partial"], entry_for(w, f).get("if_needed", False))
+    return {f: [(w["start"], w["end"], entry_for(w, f).get("if_needed", False))
                 for w in wins] for f, wins in watched_windows(day_sched).items()}
 
 
@@ -280,9 +280,7 @@ def describe_day(day, day_sched):
         if f in ww:
             labels = []
             for w in ww[f]:
-                e = entry_for(w, f)
-                flags = [t for t, on in (("partial", e["partial"]), ("if needed", e.get("if_needed"))) if on]
-                labels.append(window_label(w) + (f" ({', '.join(flags)})" if flags else ""))
+                labels.append(window_label(w) + (" (if needed)" if entry_for(w, f).get("if_needed") else ""))
             parts.append(f"Feeder {f} out " + ", ".join(labels))
         else:
             parts.append(f"Feeder {f} is not on it")
@@ -423,9 +421,9 @@ def schedule_heads_up(state, now):
                 if f"STTJ:{f}" in state.get("open", {}):
                     continue   # out right now; warn later if it comes back before this window
                 e = entry_for(w, f)
-                area, partial, if_needed = e["area"], e["partial"], e.get("if_needed")
+                area, if_needed = e["area"], e.get("if_needed")
                 notify(f"Feeder {f}: {'possible' if if_needed else 'scheduled'} outage at {hm(w['start'])}",
-                       f"WAPA's rotation has {'part of ' if partial else ''}Feeder {f}"
+                       f"WAPA's rotation has Feeder {f}"
                        f"{f' ({area})' if area else ''} out {window_label(w)}"
                        + (" if needed, based on load demand." if if_needed else ". It's only used if needed, so it may not happen.")
                        + " You'll get another alert if it does go out.", priority=3, tags="calendar,hourglass")
@@ -614,15 +612,11 @@ def track(state, data, now):
         body = " · ".join(d for d in details if d)
         if f["kind"] == "part":
             body += f"\nOn the map as: {', '.join(f['records'][:3])}"
+        # Part of a watched feeder out (a switch or recloser) means our power is out too, so
+        # it gets the same DOWN alert as the whole feeder.
         if ev.get("alerted") is None:
-            if f["kind"] == "whole":
-                notify(f"{name} is DOWN", body + link, priority=5, tags="rotating_light,zap")
-            else:
-                notify(f"Part of {name} is out", body + link, priority=4, tags="warning,zap")
-            ev["alerted"] = f["kind"]
-        elif ev["alerted"] == "part" and f["kind"] == "whole":
-            notify(f"{name} is now fully DOWN", body + link, priority=5, tags="rotating_light,zap")
-            ev["alerted"] = "whole"
+            notify(f"{name} is DOWN", body + link, priority=5, tags="rotating_light,zap")
+            ev["alerted"] = "down"
         elif f["eta"] and f["eta"] != ev.get("eta"):
             notify(f"{name}: WAPA estimate", f"Power expected back by {clock(parse(f['eta']))}.{link}",
                    priority=3, tags="hourglass")
