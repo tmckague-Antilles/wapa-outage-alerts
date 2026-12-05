@@ -6,24 +6,23 @@ on:
   workflow_dispatch:
   schedule:
     - cron: "*/10 * * * *"
+  # The page itself is published only when its files change.
+  push:
+    branches: [main]
+    paths: ["site/**", ".github/workflows/check.yml"]
 
-permissions:
-  contents: read
-  pages: write
-  id-token: write
-
-# One check at a time, so alert state is never read by two runs at once.
+# One run at a time, so alert state is never read by two runs at once.
 concurrency:
   group: wapa-check
   cancel-in-progress: false
 
 jobs:
   check:
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 6
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+    permissions:
+      contents: write   # to publish status.json on the status branch
     steps:
       - uses: actions/checkout@v4
 
@@ -58,20 +57,43 @@ jobs:
           path: state
           key: wapa-state-${{ github.run_id }}-${{ github.run_attempt }}
 
+      # The live page reads status.json from the status branch (through GitHub's API, which
+      # isn't cached). Publishing the whole site every 2 minutes made GitHub Pages stop updating.
+      # The branch holds a single commit, replaced each run.
+      - name: Publish status.json
+        if: always() && hashFiles('site/status.json') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pub=$(mktemp -d)
+          cp site/status.json "$pub/"
+          cd "$pub"
+          git init -q -b status
+          git add status.json
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "status $(date -u +%FT%TZ)"
+          for try in 1 2 3; do
+            git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" status && break
+            sleep 5
+          done
+
+  pages:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
           retention-days: 1
-      # Publishing the page sometimes fails with "No artifacts named github-pages were found"
-      # (a GitHub delay between upload and deploy). Alerts have already gone out by now, so
-      # retry once and don't fail the run over it; the page warns if it goes 10 min without a check.
       - id: deploy
         uses: actions/deploy-pages@v4
-        continue-on-error: true
-      - if: steps.deploy.outcome == 'failure'
-        run: sleep 20
-      - id: deploy_retry
-        if: steps.deploy.outcome == 'failure'
-        uses: actions/deploy-pages@v4
-        continue-on-error: true

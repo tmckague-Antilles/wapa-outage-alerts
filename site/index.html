@@ -168,21 +168,44 @@ function rotationLine(feeder, isOut) {
 // timer to have run: every time the page is shown, or a few seconds pass, check how old the
 // data is and fetch again. Old data is dimmed until fresh data arrives.
 let lastFetch = 0, loading = false, retry = null, hiddenAt = 0;
-const OLD_MS = 90000;   // not fetched for this long (it should be every 60 s) = shown dimmed as updating
+const OLD_MS = 150000;   // not fetched for this long (it should be every 2 min) = shown dimmed as updating
+// Each check saves status.json on the repo's "status" branch. GitHub's API serves it fresh but
+// allows about 60 requests an hour per device, so fetch every 2 minutes (as often as checks run)
+// and fall back to the raw file (cached up to 5 min) if the API says to slow down.
+const REPO = "tmckague-Antilles/wapa-outage-alerts";
+const LOCAL = /^(localhost|127\.|\[::1\])/.test(location.hostname);
+let apiPausedUntil = 0;
+async function fetchStatus() {
+  if (LOCAL) {
+    const r = await fetch("status.json?t=" + Date.now(), { cache: "no-store" });
+    if (!r.ok) throw new Error(r.status);
+    return r.json();
+  }
+  if (Date.now() > apiPausedUntil) {
+    try {
+      const r = await fetch(`https://api.github.com/repos/${REPO}/contents/status.json?ref=status`,
+        { headers: { Accept: "application/vnd.github.raw+json" }, cache: "no-cache" });
+      if (r.ok) return await r.json();
+      if (r.status === 403 || r.status === 429)
+        apiPausedUntil = Number(r.headers.get("x-ratelimit-reset")) * 1000 || Date.now() + 15 * 60000;
+    } catch (e) {}
+  }
+  const r = await fetch(`https://raw.githubusercontent.com/${REPO}/status/status.json`, { cache: "no-cache" });
+  if (!r.ok) throw new Error(r.status);
+  return r.json();
+}
 async function load() {
   if (loading) return;
   loading = true;
   clearTimeout(retry);
   markOld();
   try {
-    const r = await fetch("status.json?t=" + Date.now(), { cache: "no-store" });
-    if (!r.ok) throw new Error(r.status);
-    data = await r.json();
+    data = await fetchStatus();
     lastFetch = Date.now();
     render();
   } catch (e) {
     $("sub").textContent = navigator.onLine === false ? "Offline — showing old data" : "Couldn't load the latest status — retrying";
-    retry = setTimeout(load, 5000);
+    retry = setTimeout(load, 10000);
   } finally {
     loading = false;
   }
@@ -195,7 +218,7 @@ function markOld() {
 function wake() {
   if (document.hidden) { hiddenAt = Date.now(); return; }
   if (hiddenAt && Date.now() - hiddenAt > 60 * 60000) { location.reload(); return; }   // pick up page changes too
-  if (Date.now() - lastFetch > 15000) load();
+  if (Date.now() - lastFetch > 45000) load();
 }
 // ---- timeline (item 1) and last 7 days (item 2). AST is UTC-4 all year, no DST.
 const DAY = 864e5;
@@ -365,7 +388,7 @@ window.addEventListener("pageshow", wake);
 window.addEventListener("focus", wake);
 window.addEventListener("online", load);
 setInterval(() => {   // wall-clock check, so a frozen timer catches up as soon as it runs again
-  if (!document.hidden && Date.now() - lastFetch > 60000) load();
+  if (!document.hidden && Date.now() - lastFetch > 115000) load();
   document.querySelectorAll("[data-tick]").forEach(el => el.textContent = dur(Date.now() - new Date(el.dataset.tick)));
   if (data && !loading) {
     markOld();
