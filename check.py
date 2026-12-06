@@ -168,15 +168,18 @@ def span(seconds):
 # ---------------------------------------------------------------- network
 
 def get_json(endpoint, tries=3):
+    """WAPA's map server answers in a second or two when it's up. Short timeouts and a couple of
+    retries ride out blips without letting a run outlast the 2-minute schedule."""
     last = None
     for i in range(tries):
         try:
             req = urllib.request.Request(f"{BASE}/{endpoint}", headers={"User-Agent": "wapa-outage-watch/1.0", "Accept": "application/json"})
-            with urllib.request.urlopen(req, timeout=30) as r:
+            with urllib.request.urlopen(req, timeout=15) as r:
                 return json.load(r)
         except (urllib.error.URLError, TimeoutError, ValueError, OSError) as e:
             last = e
-            time.sleep(2 + 3 * i)
+            if i + 1 < tries:
+                time.sleep(3 + 4 * i)
     raise RuntimeError(f"{endpoint}: {last}")
 
 
@@ -689,7 +692,9 @@ def main():
             fx = json.loads(Path(FIXTURE).read_text())
             summary, outages = fx["summary"], fx["outages"]
         else:
-            summary, outages = get_json("outageSummary"), get_json("outages")
+            # Once WAPA's map has been down a while, try once per run so runs stay short.
+            tries = 1 if state.get("fails", 0) >= FAIL_ALERT_AFTER else 3
+            summary, outages = get_json("outageSummary", tries), get_json("outages", tries)
         if not isinstance(outages, list):
             raise RuntimeError("outages: unexpected response")
     except Exception as e:
@@ -698,14 +703,19 @@ def main():
 
     if error:
         state["fails"] = state.get("fails", 0) + 1
+        state.setdefault("fail_since", iso(now))
         if state["fails"] == FAIL_ALERT_AFTER:
-            notify("Can't reach WAPA's outage map", f"{FAIL_ALERT_AFTER} checks in a row failed ({error[:120]}). "
-                   "Feeder alerts are paused until it answers again.", priority=3, tags="warning")
+            notify("Can't reach WAPA's outage map", f"WAPA's outage map server hasn't answered since "
+                   f"{clock(parse(state['fail_since']))} ({error[:100]}). That's on WAPA's end. Feeder alerts "
+                   "are paused until it's back; you'll get a note when it is.", priority=3, tags="warning")
         status = state.get("last_status") or {"records": [], "feeders": [], "totals": {}}
     else:
         if state.get("fails", 0) >= FAIL_ALERT_AFTER:
-            notify("WAPA's outage map is back", "Feeder alerts are working again.", priority=2, tags="ok")
+            down = parse(state.get("fail_since"))
+            notify("WAPA's outage map is back", (f"It was unreachable for {span((now - down).total_seconds())}. " if down else "")
+                   + "Feeder alerts are working again.", priority=2, tags="ok")
         state["fails"] = 0
+        state.pop("fail_since", None)
         status = build(summary, outages, now)
         track(state, status, now)
         schedule_heads_up(state, now)
@@ -716,7 +726,7 @@ def main():
 
     page = dict(status)
     page.update({
-        "generated": iso(now), "last_ok": state.get("last_ok"), "error": error, "watch": WATCH,
+        "generated": iso(now), "last_ok": state.get("last_ok"), "error": error, "fail_since": state.get("fail_since"), "watch": WATCH,
         "open": {k: {"start": v["start"], "kind": v["kind"]} for k, v in state.get("open", {}).items()},
         "history": state.get("history", []),
         "sched_history": state.get("sched_history", {}),
@@ -732,8 +742,6 @@ def main():
     print(f"{now.astimezone(TZ):%Y-%m-%d %H:%M} AST · {len(status.get('records', []))} outage records · "
           f"{len(status.get('feeders', []))} feeders affected · watched: "
           + (", ".join(f"{f['feeder']} {f['kind'].upper()} ({f['customers']})" for f in watched) or "all on"))
-    if error and state["fails"] >= FAIL_ALERT_AFTER:
-        sys.exit(1)   # let GitHub email about a run of failures
 
 
 if __name__ == "__main__":

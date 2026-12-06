@@ -367,7 +367,7 @@ function render() {
   markOld();
   if (!document.body.classList.contains("old")) $("sub").textContent = `Checked ${ago(d.generated)} ago` + (d.wapa_updated ? ` · WAPA map ${clock(d.wapa_updated)}` : "");
   const warn = [];
-  if (d.error) warn.push(`The last check couldn't reach WAPA's map (${esc(d.error).slice(0, 80)}). Showing the last good data from ${clock(d.last_ok)}.`);
+  if (d.error) warn.push(`<b>WAPA's outage map isn't answering</b> (since ${clock(d.fail_since || d.generated)}). That's on WAPA's end, so this shows the last data from ${clock(d.last_ok)}. Checks keep trying every 2 minutes and alerts pick up again as soon as it's back.`);
   if (d.stale) warn.push(`WAPA hasn't updated its map since ${clock(d.wapa_updated)}, so this may be out of date.`);
   if (checkedMin > 10) warn.push(`No check has run for ${dur(checkedMin * 60000)}. Checks may be paused.`);
   $("banner").innerHTML = warn.map(w => `<div class="banner">${w}</div>`).join("");
