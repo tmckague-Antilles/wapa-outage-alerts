@@ -66,7 +66,7 @@ WAPA_EMAILS = os.environ.get("WAPA_EMAILS", "").strip()
 # and come back only as a fallback. Encrypted with HOME_KEY; the page decrypts it itself.
 HOME_KEY = os.environ.get("HOME_KEY", "")
 HOME_URL = "https://api.github.com/repos/tmckague-Antilles/appliance-clock-sync/contents/home.enc?ref=status"
-HOME_FRESH_MINUTES = 12
+HOME_FRESH_MINUTES = 20
 FROZEN_HOURS = 6          # outage records unchanged this long = WAPA's map is frozen
 HOME, HOME_BLOB, HOME_WATCHING = None, None, False
 

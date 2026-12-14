@@ -245,7 +245,7 @@ async function updateHome() {
   try { home = await decryptHome(data.home_enc, pass); homeBlob = data.home_enc; }
   catch (e) { home = null; }
 }
-const homeFresh = () => !!home && Date.now() - Date.parse(home.checked) < 12 * 60000;
+const homeFresh = () => !!home && Date.now() - Date.parse(home.checked) < 20 * 60000;
 function homeOutages() {
   const list = (home.history || []).map(h =>
     ({ s: Date.parse(h.start), e: Date.parse(h.end), by: h.end_by ? Date.parse(h.end_by) : 0 }));

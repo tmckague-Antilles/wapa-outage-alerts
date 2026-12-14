@@ -15,7 +15,7 @@ and publishes an encrypted `home.enc` on its `status` branch.
 
 This app reads that with the `HOME_KEY` secret and passes the encrypted copy through to the page
 as `home_enc`; nothing about the house is ever published in plain text. While the house check is
-running (checked within 12 minutes), this app's own 7A DOWN/back, island-wide and map-trouble
+running (checked within 20 minutes), this app's own 7A DOWN/back, island-wide and map-trouble
 alerts stay quiet, since the house alerts cover them. If the house check stops, you get "House
 power check stopped" and the WAPA alerts take over again. Rotation stats then use the house's
 outages too.
