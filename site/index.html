@@ -8,9 +8,9 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="WAPA Watch">
-<link rel="manifest" href="manifest.webmanifest">
-<link rel="icon" href="icon.svg" type="image/svg+xml">
-<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="manifest" href="manifest.webmanifest?v=2">
+<link rel="icon" href="house.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="house-180.png">
 <style>
   :root {
     --bg: #f3f5f8; --card: #ffffff; --ink: #101828; --muted: #5d6b82; --line: #e3e8ef;
@@ -80,6 +80,8 @@
   body.old main { opacity: .45; transition: opacity .2s; }
   footer { font-size: 12px; color: var(--muted); margin: 26px 4px 0; line-height: 1.5; }
   footer a { color: var(--blue); }
+  .keybtn { margin-top: 12px; font: inherit; color: var(--blue); background: none; border: 1px solid #cbd5e1;
+            border-radius: 8px; padding: 6px 10px; }
 </style>
 </head>
 <body>
@@ -99,6 +101,7 @@
     Live data from WAPA's public <a href="http://outageviewer.viwapa.vi:7575/" rel="noopener">outage map</a> and
     <a href="https://www.viwapa.vi/news-information/advisory-details" rel="noopener">rotation schedule</a>, checked every few minutes.
     Not an official WAPA service. To report an outage call (340) 773-2250, option 4.
+    <div><button id="keyBtn" class="keybtn" type="button"></button></div>
   </footer>
 </main>
 
@@ -220,13 +223,32 @@ function wake() {
 // ---- the house's own power, from the range and microwave on SmartThings (appliance-clock-sync,
 // checked every 2 minutes). It arrives encrypted; the key lives only on this device, put there
 // once by opening the page with #home=<key>. Without it the page shows WAPA's map only.
+// A home-screen app on iPhone has its own storage, separate from Safari's. iOS copies Safari's
+// cookies into it when it's added, so the key is kept as a cookie too; and the app has an
+// "Enter house key" button for when neither got there.
+function saveKey(k) {
+  localStorage.setItem("homeKey", k);
+  document.cookie = `homeKey=${encodeURIComponent(k)}; path=/; max-age=31536000; SameSite=Lax; Secure`;
+}
 (function takeKey() {
   const m = location.hash.match(/home=([^&]+)/);
   if (m) {
-    localStorage.setItem("homeKey", decodeURIComponent(m[1]));
+    saveKey(decodeURIComponent(m[1]));
     history.replaceState(null, "", location.pathname + location.search);
+  } else if (!localStorage.getItem("homeKey")) {
+    const c = document.cookie.match(/(?:^|; )homeKey=([^;]+)/);
+    if (c) saveKey(decodeURIComponent(c[1]));
   }
 })();
+function keyButton() {
+  const b = $("keyBtn");
+  b.textContent = home ? "House power: on this device ✓" : localStorage.getItem("homeKey") ? "House key didn't work. Enter it again" : "Enter house key";
+}
+document.addEventListener("click", e => {
+  if (e.target.id !== "keyBtn") return;
+  const k = prompt("Paste your house key (from the setup link, the part after home=):", "");
+  if (k && k.trim()) { saveKey(k.trim().replace(/^.*home=/, "")); homeBlob = null; load(); }
+});
 let home = null, homeBlob = null;
 async function decryptHome(b64, pass) {   // openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -md sha256 -a -A
   const raw = Uint8Array.from(atob(b64.replace(/\s+/g, "")), c => c.charCodeAt(0));
@@ -461,6 +483,7 @@ function render() {
   $("banner").innerHTML = warn.map(w => `<div class="banner">${w}</div>`).join("");
 
   $("heroes").innerHTML = d.watch.map(f => heroCard(f) + timelinePanel(f) + weekPanel(f)).join("");
+  keyButton();
 
 }
 

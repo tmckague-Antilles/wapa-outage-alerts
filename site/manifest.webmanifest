@@ -7,8 +7,8 @@
   "background_color": "#0f1b2d",
   "theme_color": "#0f1b2d",
   "icons": [
-    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png" },
-    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png" },
-    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml" }
+    { "src": "house-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "house-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "house.svg", "sizes": "any", "type": "image/svg+xml" }
   ]
 }
