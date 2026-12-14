@@ -6,6 +6,27 @@ Phone alerts when **WAPA Feeder 7A** (St. Thomas) goes down, plus a live page: 7
 - **Live page:** https://tmckague-antilles.github.io/wapa-outage-alerts/ (add it to your home screen).
 - **Data:** WAPA's public Web Outage Viewer (`http://outageviewer.viwapa.vi:7575/data/outageSummary` and `/outages`), the same feed behind WAPA's outage map, and WAPA's St. Thomas–St. John rotational outage schedule PDF (linked from viwapa.vi > Alerts). St. Croix is left out.
 
+## Your house comes first
+
+The appliance-clock-sync job checks the house itself every 2 minutes: when the range and
+microwave both drop off SmartThings the power is out. It sends "Power OUT at home" and "Power
+back at home" (with what WAPA's map says, so an internet outage isn't mistaken for a power cut)
+and publishes an encrypted `home.enc` on its `status` branch.
+
+This app reads that with the `HOME_KEY` secret and passes the encrypted copy through to the page
+as `home_enc`; nothing about the house is ever published in plain text. While the house check is
+running (checked within 12 minutes), this app's own 7A DOWN/back, island-wide and map-trouble
+alerts stay quiet, since the house alerts cover them. If the house check stops, you get "House
+power check stopped" and the WAPA alerts take over again. Rotation stats then use the house's
+outages too.
+
+The page decrypts the house status in the browser. Give a device the key once by opening the
+page with `#home=<HOME_KEY>` on the end; it's kept on that device and removed from the address.
+Without it the page shows WAPA's map only.
+
+WAPA's map can freeze: its timestamp keeps moving but the outage list never changes. If the list
+is unchanged for 6 hours the map is treated as not updating (`frozen_since`).
+
 ## What you get alerted about
 
 | Alert | Priority | When |

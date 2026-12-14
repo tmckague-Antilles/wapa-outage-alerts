@@ -60,6 +60,16 @@ SCHEDULE_SLACK_MINUTES = 30   # an outage this close to a scheduled window still
 # Script (apps-script/Code.gs) keeps this repo variable up to date; see email_schedule.py.
 WAPA_EMAILS = os.environ.get("WAPA_EMAILS", "").strip()
 
+# The house itself, through the range and microwave on SmartThings (appliance-clock-sync,
+# checked every 2 minutes). When that check is running it is the main power signal: it sends
+# "Power OUT / back at home", so this app's own 7A down/back and map-trouble alerts stay quiet
+# and come back only as a fallback. Encrypted with HOME_KEY; the page decrypts it itself.
+HOME_KEY = os.environ.get("HOME_KEY", "")
+HOME_URL = "https://api.github.com/repos/tmckague-Antilles/appliance-clock-sync/contents/home.enc?ref=status"
+HOME_FRESH_MINUTES = 12
+FROZEN_HOURS = 6          # outage records unchanged this long = WAPA's map is frozen
+HOME, HOME_BLOB, HOME_WATCHING = None, None, False
+
 
 # ---------------------------------------------------------------- names and places
 
@@ -166,6 +176,33 @@ def span(seconds):
 
 
 # ---------------------------------------------------------------- network
+
+def read_home():
+    """(encrypted blob, decrypted dict) of the house's power status, or (None, None)."""
+    if not HOME_KEY:
+        return None, None
+    try:
+        headers = {"Accept": "application/vnd.github.raw+json", "User-Agent": "wapa-outage-watch/1.0"}
+        if os.environ.get("GH_TOKEN"):
+            headers["Authorization"] = f"Bearer {os.environ['GH_TOKEN']}"
+        with urllib.request.urlopen(urllib.request.Request(HOME_URL, headers=headers), timeout=20) as r:
+            blob = r.read().strip()
+        import subprocess
+        out = subprocess.run(["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "100000", "-md", "sha256",
+                              "-a", "-A", "-d", "-pass", "env:HOME_KEY"], input=blob, capture_output=True, check=True).stdout
+        return blob.decode(), json.loads(out)
+    except Exception as e:
+        print(f"Home status not read: {e}", file=sys.stderr)
+        return None, None
+
+
+def backup_notify(title, message, **kw):
+    """A 7A or map alert that the house check makes redundant while it's running."""
+    if HOME_WATCHING:
+        print(f"[quiet: house check is running] {title}")
+        return
+    notify(title, message, **kw)
+
 
 def get_json(endpoint, tries=3):
     """WAPA's map server answers in a second or two when it's up. Short timeouts and a couple of
@@ -421,7 +458,7 @@ def schedule_heads_up(state, now):
                 key = f"{day}T{w['start']}:{f}"
                 if key in sent or not (now < start <= now + timedelta(minutes=HEADS_UP_MINUTES)):
                     continue
-                if f"STTJ:{f}" in state.get("open", {}):
+                if f"STTJ:{f}" in state.get("open", {}) or (HOME_WATCHING and not HOME.get("on", True)):
                     continue   # out right now; warn later if it comes back before this window
                 e = entry_for(w, f)
                 area, if_needed = e["area"], e.get("if_needed")
@@ -476,14 +513,21 @@ def rotation_stats(state, now):
     cov = state.get("coverage") or COVERAGE_SEED
     since = parse(cov["since"])
     gaps = [(parse(a), parse(b)) for a, b in cov["gaps"]]
+    if HOME and HOME.get("since"):   # the house's own record: exact, and checked all along
+        since, gaps = parse(HOME["since"]), []
     slack = timedelta(minutes=SCHEDULE_SLACK_MINUTES)
     out = {}
     for f in WATCH:
-        outs = [(parse(h["start"]), parse(h["end"]), "end_by" in h)
-                for h in state.get("history", []) if h["district"] == "STTJ" and h["feeder"] == f]
-        ev = state.get("open", {}).get(f"STTJ:{f}")
-        if ev:
-            outs.append((parse(ev["start"]), now, True))
+        if HOME and HOME.get("since"):
+            outs = [(parse(h["start"]), parse(h["end"]), "end_by" in h) for h in HOME.get("history", [])]
+            if HOME.get("out_since"):
+                outs.append((parse(HOME["out_since"]), now, True))
+        else:
+            outs = [(parse(h["start"]), parse(h["end"]), "end_by" in h)
+                    for h in state.get("history", []) if h["district"] == "STTJ" and h["feeder"] == f]
+            ev = state.get("open", {}).get(f"STTJ:{f}")
+            if ev:
+                outs.append((parse(ev["start"]), now, True))
         st = {"planned": 0, "planned_used": 0, "maybe": 0, "maybe_used": 0, "late": [], "over": []}
         for day, fw in state.get("sched_history", {}).items():
             for w in fw.get(f, []):
@@ -618,10 +662,11 @@ def track(state, data, now):
         # Part of a watched feeder out (a switch or recloser) means our power is out too, so
         # it gets the same DOWN alert as the whole feeder.
         if ev.get("alerted") is None:
-            notify(f"{name} is DOWN", body + link, priority=5, tags="rotating_light,zap")
-            ev["alerted"] = "down"
+            backup_notify(f"{name} is DOWN", body + link, priority=5, tags="rotating_light,zap")
+            if not HOME_WATCHING:
+                ev["alerted"] = "down"
         elif f["eta"] and f["eta"] != ev.get("eta"):
-            notify(f"{name}: WAPA estimate", f"Power expected back by {clock(parse(f['eta']))}.{link}",
+            backup_notify(f"{name}: WAPA estimate", f"Power expected back by {clock(parse(f['eta']))}.{link}",
                    priority=3, tags="hourglass")
         ev["eta"] = f["eta"] or ev.get("eta")   # the down alert above already carried any estimate
 
@@ -649,7 +694,7 @@ def track(state, data, now):
                     f"after going out at {clock(start)}." if unsure else
                     f"Off the outage map as of {clock(end)}, about {span((end - start).total_seconds())} "
                     f"after it went out at {clock(start)}.")
-            notify(f"Feeder {ev['feeder']} power is back", when + link, priority=3, tags="white_check_mark,bulb")
+            backup_notify(f"Feeder {ev['feeder']} power is back", when + link, priority=3, tags="white_check_mark,bulb")
 
     for h in history:
         fix = HISTORY_REPAIRS.get((h["feeder"], h["start"], h["end"])) or HISTORY_REPAIRS.get((h["feeder"], h["start"], h.get("end_by")))
@@ -663,7 +708,7 @@ def track(state, data, now):
     pct = data["totals"]["sttj_pct"]
     if pct >= DISTRICT_WIDE_PCT and not state.get("district_alerted"):
         if not any(is_watched(k) for k in current):
-            notify("Island-wide outage on St. Thomas", f"About {pct}% of St. Thomas-St. John customers are out "
+            backup_notify("Island-wide outage on St. Thomas", f"About {pct}% of St. Thomas-St. John customers are out "
                    f"({data['totals']['sttj_out']:,}). {', '.join(WATCH)} is very likely affected.{link}",
                    priority=5, tags="rotating_light,zap")
         state["district_alerted"] = iso(now)
@@ -672,17 +717,48 @@ def track(state, data, now):
 
     # WAPA's map has stopped updating (common when the grid itself is down).
     if data["stale"] and not state.get("stale_alerted"):
-        notify("WAPA outage map is not updating", f"WAPA last updated its map at {clock(parse(data['wapa_updated']))}. "
-               f"Alerts can't be trusted until it updates again.{link}", priority=3, tags="warning")
+        what = (f"WAPA's outage list hasn't changed since {clock(parse(data['frozen_since']))}, so the map looks frozen. "
+                if data.get("frozen_since") else f"WAPA last updated its map at {clock(parse(data['wapa_updated']))}. ")
+        backup_notify("WAPA outage map is not updating", what + f"Alerts can't be trusted until it updates again.{link}",
+                      priority=3, tags="warning")
         state["stale_alerted"] = iso(now)
     elif not data["stale"] and state.get("stale_alerted"):
         state.pop("stale_alerted")
-        notify("WAPA outage map is updating again", "Outage alerts are working normally.", priority=2, tags="ok")
+        backup_notify("WAPA outage map is updating again", "Outage alerts are working normally.", priority=2, tags="ok")
+
+
+def watch_home(state, now):
+    """Decide whether the house check is running, and say so when it stops or starts again."""
+    global HOME, HOME_BLOB, HOME_WATCHING
+    HOME_BLOB, HOME = read_home()
+    checked = parse((HOME or {}).get("checked"))
+    HOME_WATCHING = bool(checked and now - checked <= timedelta(minutes=HOME_FRESH_MINUTES))
+    if HOME_WATCHING:
+        state["home_seen"] = iso(now)
+        if state.pop("home_stale_alerted", None):
+            notify("House power check is running again", "Power alerts come from the house again.",
+                   priority=2, tags="ok")
+    elif HOME_KEY and state.get("home_seen") and not state.get("home_stale_alerted"):
+        notify("House power check stopped",
+               (f"The range/microwave check last ran at {clock(checked)}. " if checked else "")
+               + "Until it's back, 7A alerts come from WAPA's outage map.", priority=3, tags="warning")
+        state["home_stale_alerted"] = iso(now)
+
+
+def frozen_check(state, status, now):
+    """WAPA's map can keep its timestamp fresh while its outage list stops changing."""
+    sig = json.dumps(sorted([r["name"], r["customers"], r["start"]] for r in status.get("records", [])))
+    if sig != state.get("map_sig"):
+        state["map_sig"], state["map_sig_since"] = sig, iso(now)
+        return None
+    since = parse(state.get("map_sig_since"))
+    return iso(since) if since and now - since > timedelta(hours=FROZEN_HOURS) else None
 
 
 def main():
     now = now_utc()
     state = load_state()
+    watch_home(state, now)
     apply_emails(state, now)   # WAPA's alert emails come first: they're hours ahead of the PDF
     if not FIXTURE or os.environ.get("SCHEDULE_IN_TESTS"):
         refresh_schedule(state, now)
@@ -705,18 +781,21 @@ def main():
         state["fails"] = state.get("fails", 0) + 1
         state.setdefault("fail_since", iso(now))
         if state["fails"] == FAIL_ALERT_AFTER:
-            notify("Can't reach WAPA's outage map", f"WAPA's outage map server hasn't answered since "
+            backup_notify("Can't reach WAPA's outage map", f"WAPA's outage map server hasn't answered since "
                    f"{clock(parse(state['fail_since']))} ({error[:100]}). That's on WAPA's end. Feeder alerts "
                    "are paused until it's back; you'll get a note when it is.", priority=3, tags="warning")
         status = state.get("last_status") or {"records": [], "feeders": [], "totals": {}}
     else:
         if state.get("fails", 0) >= FAIL_ALERT_AFTER:
             down = parse(state.get("fail_since"))
-            notify("WAPA's outage map is back", (f"It was unreachable for {span((now - down).total_seconds())}. " if down else "")
+            backup_notify("WAPA's outage map is back", (f"It was unreachable for {span((now - down).total_seconds())}. " if down else "")
                    + "Feeder alerts are working again.", priority=2, tags="ok")
         state["fails"] = 0
         state.pop("fail_since", None)
         status = build(summary, outages, now)
+        status["frozen_since"] = frozen_check(state, status, now)
+        if status["frozen_since"]:
+            status["stale"] = True   # treat a frozen map like one that stopped updating
         track(state, status, now)
         schedule_heads_up(state, now)
         state["last_status"] = status
@@ -732,6 +811,7 @@ def main():
         "sched_history": state.get("sched_history", {}),
         "coverage": state.get("coverage", COVERAGE_SEED),
         "stats": rotation_stats(state, now),
+        "home_enc": HOME_BLOB,   # encrypted; only a page that has HOME_KEY can read it
         "schedule": {k: v for k, v in state.get("schedule", {}).items() if k in ("days", "error", "url", "checked")},
     })
     SITE_DIR.mkdir(parents=True, exist_ok=True)

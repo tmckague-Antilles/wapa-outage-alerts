@@ -198,6 +198,7 @@ async function load() {
   try {
     data = await fetchStatus();
     lastFetch = Date.now();
+    await updateHome();
     render();
   } catch (e) {
     $("sub").textContent = navigator.onLine === false ? "Offline — showing old data" : "Couldn't load the latest status — retrying";
@@ -216,6 +217,52 @@ function wake() {
   if (hiddenAt && Date.now() - hiddenAt > 60 * 60000) { location.reload(); return; }   // pick up page changes too
   if (Date.now() - lastFetch > 45000) load();
 }
+// ---- the house's own power, from the range and microwave on SmartThings (appliance-clock-sync,
+// checked every 2 minutes). It arrives encrypted; the key lives only on this device, put there
+// once by opening the page with #home=<key>. Without it the page shows WAPA's map only.
+(function takeKey() {
+  const m = location.hash.match(/home=([^&]+)/);
+  if (m) {
+    localStorage.setItem("homeKey", decodeURIComponent(m[1]));
+    history.replaceState(null, "", location.pathname + location.search);
+  }
+})();
+let home = null, homeBlob = null;
+async function decryptHome(b64, pass) {   // openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -md sha256 -a -A
+  const raw = Uint8Array.from(atob(b64.replace(/\s+/g, "")), c => c.charCodeAt(0));
+  if (new TextDecoder().decode(raw.slice(0, 8)) !== "Salted__") throw new Error("not an openssl blob");
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveBits"]);
+  const bits = new Uint8Array(await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt: raw.slice(8, 16), iterations: 100000 }, base, 384));
+  const key = await crypto.subtle.importKey("raw", bits.slice(0, 32), "AES-CBC", false, ["decrypt"]);
+  const plain = await crypto.subtle.decrypt({ name: "AES-CBC", iv: bits.slice(32, 48) }, key, raw.slice(16));
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+async function updateHome() {
+  const pass = localStorage.getItem("homeKey");
+  if (!pass || !data.home_enc) { home = null; return; }
+  if (data.home_enc === homeBlob && home) return;
+  try { home = await decryptHome(data.home_enc, pass); homeBlob = data.home_enc; }
+  catch (e) { home = null; }
+}
+const homeFresh = () => !!home && Date.now() - Date.parse(home.checked) < 12 * 60000;
+function homeOutages() {
+  const list = (home.history || []).map(h =>
+    ({ s: Date.parse(h.start), e: Date.parse(h.end), by: h.end_by ? Date.parse(h.end_by) : 0 }));
+  if (home.out_since) list.push({ s: Date.parse(home.out_since), e: homeFresh() ? Date.now() : Date.parse(home.checked), by: 0 });
+  return list;
+}
+function wapaMapLine(feeder) {   // what WAPA's map says, as one short line
+  const f = data.feeders.find(x => x.key === "STTJ:" + feeder);
+  if (data.error) return `WAPA's map: <b>not answering</b> since ${clock(data.fail_since || data.generated)}`;
+  if (data.frozen_since) return `WAPA's map: <b>frozen</b> (no changes since ${clock(data.frozen_since)})`;
+  if (data.stale) return `WAPA's map: <b>not updated</b> since ${clock(data.wapa_updated)}`;
+  if (!f) return `WAPA's map: ${esc(feeder)} <b>on</b>`;
+  const since = (data.open["STTJ:" + feeder] || {}).start || f.since;
+  return `WAPA's map: ${esc(feeder)} <b>out</b> since ${clock(since)}` + (f.customers ? ` · ${fmtN(f.customers)} customers` : "")
+    + (f.eta ? ` · back by ${clock(f.eta)}` : "") + (f.cause ? ` · ${esc(f.cause)}` : "");
+}
+
 // ---- timeline (item 1) and last 7 days (item 2). AST is UTC-4 all year, no DST.
 const DAY = 864e5;
 const dayStart = day => Date.parse(day + "T00:00:00-04:00");
@@ -233,6 +280,11 @@ function planFor(feeder, day) {   // null = no schedule known for that day
   return sh ? (sh[feeder] || []) : null;
 }
 function blindSpots() {   // times no checks ran: before watching started, and gaps
+  if (home) {
+    const out = home.since ? [[0, Date.parse(home.since)]] : [];
+    if (!homeFresh()) out.push([Date.parse(home.checked), Date.now()]);
+    return out;
+  }
   const c = data.coverage || {};
   const out = (c.gaps || []).map(([a, b]) => [Date.parse(a), Date.parse(b)]);
   if (c.since) out.push([0, Date.parse(c.since)]);
@@ -269,12 +321,13 @@ function hoursOut(day, outs) {
 }
 function timelinePanel(feeder) {
   const today = todayStr(), tmr = todayStr(1);
-  const outs = outagesFor(feeder), gaps = blindSpots();
+  const outs = home ? homeOutages() : outagesFor(feeder), gaps = blindSpots();
   const planT = planFor(feeder, today), planM = planFor(feeder, tmr);
   const lanes = [
     `<div class="lane"><span class="ll">Plan</span>${track(today, { plan: planT, now: true })}</div>`,
-    `<div class="lane"><span class="ll">Actual</span>${track(today, { outs, gaps, now: true })}</div>`,
+    `<div class="lane"><span class="ll">${home ? "Home" : "Actual"}</span>${track(today, { outs, gaps, now: true })}</div>`,
   ];
+  if (home) lanes.push(`<div class="lane"><span class="ll">WAPA map</span>${track(today, { outs: outagesFor(feeder), now: true })}</div>`);
   if (planM && planM.length) lanes.push(`<div class="lane"><span class="ll">${esc(dayName(tmr))}</span>${track(tmr, { plan: planM })}</div>`);
   const note = planT === null ? "no schedule yet" : planT.length ? "" : `${feeder} not on schedule`;
   return `<section class="panel"><h2><span>Today · ${esc(feeder)}</span><span>${esc(note)}</span></h2>
@@ -306,7 +359,7 @@ function statsLines(st) {
   return lines.map(l => `<div>${l}</div>`).join("");
 }
 function weekPanel(feeder) {
-  const outs = outagesFor(feeder), gaps = blindSpots();
+  const outs = home ? homeOutages() : outagesFor(feeder), gaps = blindSpots();
   const rows = [];
   let total = 0, anyUnsure = false;
   for (let i = 0; i < 7; i++) {
@@ -316,7 +369,7 @@ function weekPanel(feeder) {
       ${track(day, { plan: planFor(feeder, day), outs, gaps, now: true })}
       <span class="hrs">${h >= 0.05 ? h.toFixed(1) + (unsure ? "+" : "") + " h" : "—"}</span></div>`);
   }
-  return `<section class="panel week"><h2><span>Last 7 days · ${esc(feeder)}</span><span>${total.toFixed(1)}${anyUnsure ? "+" : ""} h out</span></h2>
+  return `<section class="panel week"><h2><span>Last 7 days · ${home ? "Home" : esc(feeder)}</span><span>${total.toFixed(1)}${anyUnsure ? "+" : ""} h out</span></h2>
     ${rows.join("")}
     <div class="stats">${statsLines((data.stats || {})[feeder])}</div></section>`;
 }
@@ -324,7 +377,40 @@ async function loadPlaces() {
   try { places = (await (await fetch("places.json")).json()).feeders; } catch (e) {}
 }
 
+function homeCard(feeder) {
+  const f = data.feeders.find(x => x.key === "STTJ:" + feeder);
+  const wapaOk = !data.error && !data.stale && !data.frozen_since;
+  const hist = home.history || [];
+  let cls = "on", state = "Power on", lines;
+  if (home.out_since) {
+    cls = "down"; state = "Power OUT";
+    const since = home.out_since;
+    const hint = wapaOk && !f && !rotationNow(feeder)
+      ? `<div class="facts"><span>WAPA doesn't list ${esc(feeder)}, and it isn't a rotation window. If that stays true, it may be your internet rather than the power.</span></div>` : "";
+    lines = `<div class="since">since ${clock(since)} · <span data-tick="${since}">${dur(Date.now() - new Date(since))}</span></div>
+      <div class="facts"><span>${wapaMapLine(feeder)}</span></div>${hint}`;
+  } else {
+    const last = hist[hist.length - 1];
+    const recent = hist.filter(h => Date.parse(h.end) > Date.now() - DAY);
+    const hrs = recent.reduce((s, h) => s + (Date.parse(h.end) - Math.max(Date.parse(h.start), Date.now() - DAY)), 0) / 36e5;
+    lines = (last ? `<div class="since">Last outage ended ${clock(last.end_by || last.end)} (${dur(Date.parse(last.end) - Date.parse(last.start))})</div>
+      <div class="facts"><span><b>${recent.length}</b> outage${recent.length === 1 ? "" : "s"} in the past 24 hours</span><span><b>${hrs.toFixed(1)}</b> hours out</span></div>`
+      : `<div class="since">No outages recorded</div>`)
+      + `<div class="facts"><span>${wapaMapLine(feeder)}</span></div>`;
+  }
+  return `<div class="hero ${cls}">
+    <div class="label"><span>Home · Feeder ${esc(feeder)}</span><span>checked ${ago(home.checked)} ago</span></div>
+    <div class="state">${state}</div>${lines}
+    ${rotationLine(feeder, !!home.out_since)}
+  </div>`;
+}
+function rotationNow(feeder) {
+  const s = sched();
+  return !!s && s.windows.some(w => w.feeders.some(x => x.feeder === feeder) && winState(s.day, w) === "now");
+}
+
 function heroCard(feeder) {
+  if (homeFresh()) return homeCard(feeder);
   const key = "STTJ:" + feeder;
   const f = data.feeders.find(x => x.key === key);
   const hist = data.history.filter(h => h.district === "STTJ" && h.feeder === feeder);
@@ -367,8 +453,10 @@ function render() {
   markOld();
   if (!document.body.classList.contains("old")) $("sub").textContent = `Checked ${ago(d.generated)} ago` + (d.wapa_updated ? ` · WAPA map ${clock(d.wapa_updated)}` : "");
   const warn = [];
-  if (d.error) warn.push(`<b>WAPA's outage map isn't answering</b> (since ${clock(d.fail_since || d.generated)}). That's on WAPA's end, so this shows the last data from ${clock(d.last_ok)}. Checks keep trying every 2 minutes and alerts pick up again as soon as it's back.`);
-  if (d.stale) warn.push(`WAPA hasn't updated its map since ${clock(d.wapa_updated)}, so this may be out of date.`);
+  if (home && !homeFresh()) warn.push(`<b>The house power check last ran ${ago(home.checked)} ago</b>, so this shows WAPA's map instead. Check that the cron-job.org job for the appliance clocks is still running.`);
+  if (!homeFresh() && d.frozen_since) warn.push(`WAPA's outage list hasn't changed since ${clock(d.frozen_since)}. The map looks frozen, so this may be out of date.`);
+  if (homeFresh()) { /* WAPA's state is shown in the card */ } else if (d.error) warn.push(`<b>WAPA's outage map isn't answering</b> (since ${clock(d.fail_since || d.generated)}). That's on WAPA's end, so this shows the last data from ${clock(d.last_ok)}. Checks keep trying every 2 minutes and alerts pick up again as soon as it's back.`);
+  if (d.stale && !d.frozen_since && !homeFresh()) warn.push(`WAPA hasn't updated its map since ${clock(d.wapa_updated)}, so this may be out of date.`);
   if (checkedMin > 10) warn.push(`No check has run for ${dur(checkedMin * 60000)}. Checks may be paused.`);
   $("banner").innerHTML = warn.map(w => `<div class="banner">${w}</div>`).join("");
 
